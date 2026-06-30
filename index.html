@@ -1,0 +1,1497 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<title>Smymeanx</title>
+
+<!-- PWA: ทำให้ "เพิ่มลงในหน้าจอโฮม" ของ Safari เปิดแบบเต็มจอเหมือนแอปจริง -->
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Smymeanx" />
+<meta name="theme-color" content="#C9A8E8" />
+<link rel="apple-touch-icon" href="icon.png" />
+<link rel="manifest" href="manifest.json" />
+
+<link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;600;700;800&display=swap" rel="stylesheet">
+
+<!-- React 18 + ReactDOM (production build, served from CDN) -->
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<!-- Babel Standalone: แปลง JSX เป็น JS ในเบราว์เซอร์โดยตรง ไม่ต้อง build ล่วงหน้า -->
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+<style>
+  html, body { margin:0; padding:0; background:#FDF6FF; -webkit-tap-highlight-color: transparent; }
+  body { overscroll-behavior-y: none; }
+  #root { min-height: 100vh; }
+  /* กันการลากหน้าจอ rubber-band ของ Safari ที่ทำให้รู้สึกไม่เหมือนแอป */
+  html { position: fixed; height: 100%; overflow: hidden; width: 100%; }
+  body { height: 100%; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useRef, useMemo } = React;
+
+
+const COLORS = {
+  pink: "#FFB3D1", pinkLight: "#FFE4F0",
+  purple: "#C9A8E8", purpleLight: "#EDE0FA",
+  blue: "#A8D8EA", blueLight: "#DCF0F8",
+  yellow: "#FFE5A0", yellowLight: "#FFF7DC",
+  green: "#A8E8C8", greenLight: "#DCFAEE",
+  red: "#F3A6A6", redLight: "#FCE4E4",
+  white: "#FFFFFF", text: "#5A4A6A", textLight: "#8B7BA8",
+  border: "#E8D5F0", bg: "#FDF6FF",
+};
+
+const initialBorrowers = [
+  { id: 1, name: "คุณสมศรี มีสุข", phone: "0812345678", active: true },
+  { id: 2, name: "คุณวิชัย ดีดี", phone: "0898765432", active: true },
+];
+
+function todayISO() { return new Date().toISOString().split("T")[0]; }
+
+// loanType: "cash" = ปล่อยเงินกู้, "installment" = ผ่อนสินค้า
+const emptyLoan = {
+  id: null,
+  loanType: "cash",
+  borrowerId: "", borrowerName: "", borrowerPhone: "",
+  // เงินกู้
+  amount: "", interestRate: "", interestAmount: "",
+  fundSource: "own",   // "own" | "shopee"
+  shopeeInterest: "",
+  dueDate: "",
+  startDate: todayISO(),
+  months: 1,
+  // ผ่อนสินค้า
+  productName: "", productMonths: "", pricePerMonth: "", totalProductPrice: "",
+  shopeeProductInterest: "",
+  // ทั่วไป
+  notes: "", invoiceNo: "",
+  paid: false,
+  createdAt: new Date().toISOString(), payments: [],
+};
+
+function formatCurrency(n) {
+  if (!n && n !== 0) return "-";
+  return Number(n).toLocaleString("th-TH", { minimumFractionDigits: 0, maximumFractionDigits: 0 });
+}
+function formatDate(d) {
+  if (!d) return "-";
+  return new Date(d).toLocaleDateString("th-TH", { year: "numeric", month: "long", day: "numeric" });
+}
+function formatDateShort(d) {
+  if (!d) return "-";
+  return new Date(d).toLocaleDateString("th-TH", { year: "2-digit", month: "short", day: "numeric" });
+}
+function daysUntil(dateStr) {
+  if (!dateStr) return null;
+  const today = new Date(); today.setHours(0,0,0,0);
+  const due = new Date(dateStr); due.setHours(0,0,0,0);
+  return Math.round((due - today) / 86400000);
+}
+
+// derive status: paid -> "paid"; overdue (due date passed, unpaid) -> "overdue"; else -> "pending"
+function loanStatus(loan) {
+  if (loan.paid) return "paid";
+  const d = daysUntil(loan.dueDate);
+  if (d !== null && d < 0) return "overdue";
+  return "pending";
+}
+const STATUS_META = {
+  pending: { label: "รอชำระ", bg: "#FFF7DC", fg: "#92600E", dot: "#F2B705" },
+  paid:    { label: "ชำระแล้ว", bg: "#E8F5E9", fg: "#2E7D32", dot: "#4CAF50" },
+  overdue: { label: "ครบกำหนด", bg: "#FDE4E4", fg: "#C0392B", dot: "#E74C3C" },
+};
+
+// ── Export helpers (pure JS, zero CDN, iOS-safe) ────────────────────────────
+
+// Blob download via anchor click — works on desktop browsers and Android Chrome.
+// (On iOS Safari this typically just opens the image instead of saving it,
+// which is why downloadImage() also offers a Web Share + long-press fallback.)
+function dlBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click();
+  setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 200);
+}
+
+// Draw invoice onto an offscreen canvas — pure Canvas2D, no external libs
+function drawInvoiceToCanvas(loan, logoImg) {
+  const W = 560, PAD = 28;
+  // measure sections
+  const isInstall = loan.loanType === "installment";
+  const principal = isInstall ? Number(loan.pricePerMonth||0)*Number(loan.productMonths||0) : Number(loan.amount||0);
+  const interest  = isInstall ? 0 : Number(loan.interestAmount||0);
+  const total     = principal + interest;
+  const st        = loanStatus(loan);
+  const STATUS_COLORS = {
+    pending:{ bg:"#FFF7DC", fg:"#92600E", dot:"#F2B705" },
+    paid:   { bg:"#E8F5E9", fg:"#2E7D32", dot:"#4CAF50" },
+    overdue:{ bg:"#FDE4E4", fg:"#C0392B", dot:"#E74C3C" },
+  };
+  const SC = STATUS_COLORS[st];
+  const fmtN = (n) => (!n && n!==0) ? "-" : Number(n).toLocaleString("th-TH",{minimumFractionDigits:0,maximumFractionDigits:0});
+  const fmtD = (d) => !d ? "-" : new Date(d).toLocaleDateString("th-TH",{year:"numeric",month:"long",day:"numeric"});
+
+  // Compute height of each fixed section (these never change size)
+  const HEADER_H   = 130;
+  const CUSTOMER_H = 86;
+  const TABLE_H    = isInstall ? 96 : (interest > 0 ? 150 : 96);
+  const SUMMARY_H  = 134 + (loan.notes ? 80 : 0);
+  const FOOTER_H   = 148;
+  const fixedH = HEADER_H + CUSTOMER_H + TABLE_H + SUMMARY_H + FOOTER_H + 20;
+
+  // Force the final canvas to a fixed 9 : 19.5 aspect ratio (tall phone-screen shape).
+  // Any extra height beyond what the fixed sections need is added as a flexible pink
+  // "filler" gap between the table and the summary box — exactly where the dashed
+  // empty rows sit in the on-screen preview. This means header/customer/table rows/
+  // summary/footer always render at their natural, undistorted size; only the empty
+  // space between sections grows or shrinks to satisfy the ratio.
+  const RATIO_W = 9, RATIO_H = 14.83;
+  const targetH = Math.round(W * RATIO_H / RATIO_W);
+  const MIN_FILLER = 12; // keep at least this much gap even if content is already tall
+  const filler = Math.max(MIN_FILLER, targetH - fixedH);
+  const H = fixedH + filler;
+
+  const cv = document.createElement("canvas");
+  cv.width = W * 2; cv.height = H * 2; // @2x for sharpness
+  const ctx = cv.getContext("2d");
+  ctx.scale(2, 2);
+
+  // Fill the whole canvas with light pink first — same color as the customer band (#FFF0F7).
+  // Without this, any gap between drawn sections stays transparent, which some image
+  // viewers/exporters render as solid black. This guarantees there is never a black area.
+  ctx.fillStyle = "#FFF0F7";
+  ctx.fillRect(0, 0, W, H);
+
+  // helpers
+  const font = (size, weight="400", fam="sans-serif") => `${weight} ${size}px ${fam}`;
+  const fillRoundRect = (x,y,w,h,r,color) => {
+    ctx.fillStyle = color; ctx.beginPath();
+    ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.arcTo(x+w,y,x+w,y+r,r);
+    ctx.lineTo(x+w,y+h-r); ctx.arcTo(x+w,y+h,x+w-r,y+h,r);
+    ctx.lineTo(x+r,y+h); ctx.arcTo(x,y+h,x,y+h-r,r);
+    ctx.lineTo(x,y+r); ctx.arcTo(x,y,x+r,y,r);
+    ctx.closePath(); ctx.fill();
+  };
+  const strokeRoundRect = (x,y,w,h,r,color,lw=1) => {
+    ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.beginPath();
+    ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.arcTo(x+w,y,x+w,y+r,r);
+    ctx.lineTo(x+w,y+h-r); ctx.arcTo(x+w,y+h,x+w-r,y+h,r);
+    ctx.lineTo(x+r,y+h); ctx.arcTo(x,y+h,x,y+h-r,r);
+    ctx.lineTo(x,y+r); ctx.arcTo(x,y,x+r,y,r);
+    ctx.closePath(); ctx.stroke();
+  };
+  const linGrad = (x1,y1,x2,y2,stops) => {
+    const g = ctx.createLinearGradient(x1,y1,x2,y2);
+    stops.forEach(([t,c]) => g.addColorStop(t,c)); return g;
+  };
+  // builds the rounded-rect path only (caller sets fillStyle/strokeStyle beforehand)
+  const fillRoundRectPath = (x,y,w,h,r) => {
+    ctx.beginPath();
+    ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.arcTo(x+w,y,x+w,y+r,r);
+    ctx.lineTo(x+w,y+h-r); ctx.arcTo(x+w,y+h,x+w-r,y+h,r);
+    ctx.lineTo(x+r,y+h); ctx.arcTo(x,y+h,x,y+h-r,r);
+    ctx.lineTo(x,y+r); ctx.arcTo(x,y,x+r,y,r);
+    ctx.closePath();
+  };
+
+  // ── HEADER ──
+  let y = 0;
+  ctx.fillStyle = linGrad(0,0,W,HEADER_H,[[0,"#C9A8E8"],[0.6,"#FFB3D1"],[1,"#FFE5A0"]]);
+  ctx.fillRect(0,0,W,HEADER_H);
+  // decorative circles
+  ctx.globalAlpha = 0.18; fillRoundRect(W-54,-18,90,90,45,"#fff");
+  ctx.globalAlpha = 0.12; fillRoundRect(W-20,HEADER_H-48,60,60,30,"#fff");
+  ctx.globalAlpha = 1;
+  // logo or brand text
+  if (logoImg) {
+    const lh = 48, lw = Math.min(150, lh * (logoImg.width/logoImg.height));
+    ctx.drawImage(logoImg, PAD, 24, lw, lh);
+  } else {
+    ctx.font = font(25,"700"); ctx.fillStyle = "#fff";
+    ctx.fillText("Smymeanx", PAD, 54);
+  }
+  // "ใบแจ้งหนี้" badge — text centered inside the box, larger font
+  const badgeW = 132, badgeH = 42, badgeX = W-PAD-badgeW, badgeY = 18;
+  fillRoundRect(badgeX, badgeY, badgeW, badgeH, 12, "rgba(255,255,255,0.55)");
+  strokeRoundRect(badgeX, badgeY, badgeW, badgeH, 12, "rgba(255,255,255,0.7)", 1);
+  ctx.font = font(19,"800"); ctx.fillStyle = "#5A4A6A"; ctx.textAlign = "center";
+  ctx.fillText("ใบแจ้งหนี้", badgeX + badgeW/2, badgeY + badgeH/2 + 7);
+  ctx.textAlign = "left";
+  // invoice no + date
+  ctx.font = font(12,"600"); ctx.fillStyle = "rgba(90,74,106,0.65)"; ctx.fillText("เลขที่", PAD, 92);
+  ctx.font = font(16,"700"); ctx.fillStyle = "#6D28D9"; ctx.fillText(loan.invoiceNo||"-", PAD, 114);
+  ctx.font = font(12,"400"); ctx.fillStyle = "rgba(90,74,106,0.6)"; ctx.textAlign="right";
+  ctx.fillText("วันที่", W-PAD, 92);
+  ctx.font = font(15,"600"); ctx.fillStyle = "rgba(90,74,106,0.85)";
+  ctx.fillText(fmtD(loan.createdAt), W-PAD, 114);
+  ctx.textAlign = "left";
+  y = HEADER_H;
+
+  // ── CUSTOMER ──
+  ctx.fillStyle = "#FFF0F7"; ctx.fillRect(0, y, W, CUSTOMER_H);
+  ctx.strokeStyle = "#F3D5E8"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0,y+CUSTOMER_H); ctx.lineTo(W,y+CUSTOMER_H); ctx.stroke();
+  ctx.font = font(13,"700"); ctx.fillStyle = "#B07A9A"; ctx.fillText("ลูกค้า", PAD, y+24);
+  ctx.font = font(19,"700"); ctx.fillStyle = "#5A4A6A"; ctx.fillText(loan.borrowerName||"-", PAD, y+50);
+  ctx.font = font(16,"400"); ctx.fillStyle = "#8B7BA8"; ctx.fillText(loan.borrowerPhone||"-", PAD, y+72);
+  // status badge
+  const bW = 116, bH = 34, bX = W-PAD-bW, bY = y+22;
+  fillRoundRect(bX, bY, bW, bH, 17, SC.bg);
+  ctx.beginPath(); ctx.arc(bX+18, bY+17, 5, 0, Math.PI*2); ctx.fillStyle = SC.dot; ctx.fill();
+  ctx.font = font(13,"700"); ctx.fillStyle = SC.fg; ctx.textAlign = "center";
+  ctx.fillText(STATUS_META[st].label, bX+bW/2+6, bY+22); ctx.textAlign = "left";
+  y += CUSTOMER_H;
+
+  // ── TABLE ──
+  // header row
+  const thGrad = linGrad(0,y,W,y+42,[[0,"#E9D5FF"],[1,"#FBCFE8"]]);
+  ctx.fillStyle = thGrad; ctx.fillRect(0,y,W,42);
+  ctx.font = font(14,"700"); ctx.fillStyle = "#5A4A6A";
+  ctx.fillText("รายละเอียด", PAD, y+27);
+  ctx.textAlign="center"; ctx.fillText("จำนวน", W*0.62, y+27); ctx.textAlign="right";
+  ctx.fillText("รวม", W-PAD, y+27); ctx.textAlign="left";
+  y += 42;
+  // rows
+  const drawRow = (desc, qty, amt, bg="#FAFAFF") => {
+    ctx.fillStyle = bg; ctx.fillRect(0, y, W, 54);
+    ctx.strokeStyle = "#E8D5F0"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(0,y+54); ctx.lineTo(W,y+54); ctx.stroke();
+    ctx.font = font(16,"400"); ctx.fillStyle = "#5A4A6A"; ctx.fillText(desc, PAD, y+33);
+    ctx.textAlign="center"; ctx.fillStyle = "#5A4A6A"; ctx.fillText(qty, W*0.62, y+33);
+    ctx.textAlign="right"; ctx.font = font(16,"700"); ctx.fillStyle = "#5A4A6A"; ctx.fillText(amt, W-PAD, y+33);
+    ctx.textAlign="left"; y += 54;
+  };
+  if (isInstall) {
+    drawRow(loan.productName||"ผ่อนสินค้า", `${loan.productMonths||"-"} งวด`, `฿${fmtN(loan.pricePerMonth)}/งวด`);
+  } else {
+    drawRow("เงินต้น", "1", `฿${fmtN(loan.amount)}`);
+    if (interest > 0) drawRow("ดอกเบี้ย", "1", `฿${fmtN(interest)}`);
+  }
+
+  // flexible filler gap — absorbs whatever extra height is needed to hit the target ratio
+  y += filler;
+
+  // ── SUMMARY ──
+  const SBPAD = PAD + 4;
+  // total box — draw gradient fill directly via path, no "transparent" fillStyle bug
+  const totalGrad = linGrad(SBPAD, y, W-SBPAD, y+60, [[0,"#EDE0FA"],[1,"#FFE4F0"]]);
+  ctx.fillStyle = totalGrad;
+  fillRoundRectPath(SBPAD, y, W-SBPAD*2, 60, 13);
+  ctx.fill();
+  strokeRoundRect(SBPAD, y, W-SBPAD*2, 60, 13, "#E8D5F0", 1.5);
+  ctx.font = font(17,"700"); ctx.fillStyle = "#5A4A6A"; ctx.fillText("ยอดรวมทั้งหมด", SBPAD+18, y+37);
+  ctx.font = font(25,"800"); ctx.fillStyle = "#7C3AED"; ctx.textAlign="right";
+  ctx.fillText(`฿${fmtN(total)}`, W-SBPAD-18, y+39); ctx.textAlign="left";
+  y += 98;
+  // due date — bigger text, more breathing room below the total box
+  ctx.font = font(18,"600"); ctx.fillStyle = "#8B7BA8";
+  ctx.fillText("กำหนดชำระ: ", PAD, y);
+  ctx.font = font(19,"800"); ctx.fillStyle = "#5A4A6A";
+  ctx.fillText(loan.dueDate ? fmtD(loan.dueDate) : "-", PAD+126, y);
+  y += 36;
+  // notes
+  if (loan.notes) {
+    y += 6;
+    fillRoundRect(SBPAD, y, W-SBPAD*2, 66, 11, "#FFF7DC");
+    strokeRoundRect(SBPAD, y, W-SBPAD*2, 66, 11, "#FFE5A0", 1);
+    ctx.font = font(14,"700"); ctx.fillStyle = "#92400E"; ctx.fillText("หมายเหตุ", SBPAD+13, y+24);
+    ctx.font = font(14,"400"); ctx.fillStyle = "#78350F"; ctx.fillText(loan.notes, SBPAD+13, y+48);
+    y += 74;
+  }
+
+  // ── FOOTER ──
+  y += 18;
+  ctx.fillStyle = linGrad(0,y,W,y+FOOTER_H,[[0,"#EDE0FA"],[1,"#DCF0F8"]]);
+  ctx.fillRect(0, y, W, H-y);
+  ctx.strokeStyle = "#E8D5F0"; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke();
+  ctx.font = font(13,"700"); ctx.fillStyle = "#8B7BA8"; ctx.fillText("ช่องทางชำระเงิน", PAD, y+28);
+  ctx.font = font(19,"800"); ctx.fillStyle = "#6D28D9"; ctx.fillText("พร้อมเพย์ 0617065247", PAD, y+56);
+  ctx.font = font(16,"400"); ctx.fillStyle = "#8B7BA8"; ctx.fillText("สุภัสสรา ป้านภูมิ", PAD, y+79);
+  // yellow note box
+  fillRoundRect(SBPAD, y+90, W-SBPAD*2, 42, 11, "#FFF7DC");
+  strokeRoundRect(SBPAD, y+90, W-SBPAD*2, 42, 11, "#FFE5A0", 1);
+  ctx.font = font(14,"400"); ctx.fillStyle = "#713F12"; ctx.textAlign="center";
+  ctx.fillText("กรุณาส่งสลิปทุกครั้งหลังชำระเงิน ขอบคุณค่ะ", W/2, y+116);
+  ctx.textAlign="left";
+
+  return cv;
+}
+
+// ── Shared styles (stable identity outside component to avoid remount/focus bugs) ──
+const S = {
+  app: { fontFamily:"'Sarabun','Prompt',sans-serif", minHeight:"100vh", background:COLORS.bg, color:COLORS.text },
+  nav: { background:"linear-gradient(135deg,#FFB3D1 0%,#C9A8E8 50%,#A8D8EA 100%)", padding:"12px 20px", display:"flex", alignItems:"center", gap:16, boxShadow:"0 2px 12px rgba(201,168,232,0.3)", flexWrap:"wrap" },
+  navBrand: { fontWeight:700, fontSize:18, color:"#fff", textShadow:"0 1px 3px rgba(0,0,0,0.2)", cursor:"pointer" },
+  navBtn: (a) => ({ background:a?"rgba(255,255,255,0.9)":"rgba(255,255,255,0.4)", border:"none", borderRadius:20, padding:"6px 16px", cursor:"pointer", fontWeight:600, color:a?COLORS.text:"#fff", fontSize:13, fontFamily:"inherit", position:"relative" }),
+  navBadge: { position:"absolute", top:-4, right:-4, background:"#E74C3C", color:"#fff", borderRadius:10, fontSize:10, fontWeight:800, padding:"1px 5px", minWidth:14, textAlign:"center" },
+  wrap: { maxWidth:1100, margin:"0 auto", padding:"20px 16px" },
+  card: { background:"#fff", borderRadius:16, padding:20, boxShadow:"0 2px 16px rgba(201,168,232,0.12)", border:`1px solid ${COLORS.border}`, marginBottom:16 },
+  stat: (c) => ({ background:`linear-gradient(135deg,${c}40 0%,${c}20 100%)`, borderRadius:14, padding:"16px 20px", border:`1px solid ${c}60` }),
+  fg: { marginBottom:14 },
+  label: { display:"block", fontSize:13, fontWeight:600, color:COLORS.textLight, marginBottom:4 },
+  req: { color:"#E74C3C", marginLeft:4, fontWeight:800 },
+  input: (err) => ({ width:"100%", padding:"10px 14px", borderRadius:10, border:`1.5px solid ${err?"#E74C3C":COLORS.border}`, fontSize:14, color:COLORS.text, background:err?"#FFF5F5":"#fff", boxSizing:"border-box", fontFamily:"inherit", outline:"none" }),
+  sel: { width:"100%", padding:"10px 14px", borderRadius:10, border:`1.5px solid ${COLORS.border}`, fontSize:14, color:COLORS.text, background:"#fff", boxSizing:"border-box", fontFamily:"inherit" },
+  btn: (c=COLORS.purple) => ({ background:`linear-gradient(135deg,${c},${c}CC)`, border:"none", borderRadius:10, padding:"10px 20px", cursor:"pointer", color:"#fff", fontWeight:700, fontSize:14, fontFamily:"inherit", boxShadow:`0 4px 12px ${c}40` }),
+  btnD: { background:"#D8D0E0", border:"none", borderRadius:10, padding:"10px 20px", cursor:"not-allowed", color:"#fff", fontWeight:700, fontSize:14, fontFamily:"inherit" },
+  btnO: { background:"transparent", border:`2px solid ${COLORS.purple}`, borderRadius:10, padding:"8px 16px", cursor:"pointer", color:COLORS.purple, fontWeight:600, fontSize:13, fontFamily:"inherit" },
+  th: { background:`linear-gradient(135deg,${COLORS.purpleLight},${COLORS.pinkLight})`, padding:"10px 14px", textAlign:"left", fontWeight:700, color:COLORS.text, borderBottom:`2px solid ${COLORS.border}` },
+  td: { padding:"10px 14px", borderBottom:`1px solid ${COLORS.border}80`, verticalAlign:"middle" },
+  badge: (s) => ({ display:"inline-flex", alignItems:"center", gap:5, padding:"3px 10px", borderRadius:20, fontSize:11, fontWeight:700, background:STATUS_META[s].bg, color:STATUS_META[s].fg }),
+  g2: { display:"grid", gridTemplateColumns:"1fr 1fr", gap:14 },
+  mo: { position:"fixed", inset:0, background:"rgba(90,74,106,0.4)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:1000, padding:16 },
+  modal: { background:"#fff", borderRadius:20, padding:24, maxWidth:420, width:"100%", boxShadow:"0 20px 60px rgba(201,168,232,0.3)" },
+};
+
+const Star = () => <span style={S.req}>*</span>;
+
+// ── Step section wrapper (top-level: stable identity, no remount-on-keystroke) ──
+const StepBox = ({ num, title, color, border, children }) => (
+  <div style={{ background:"#fff", borderRadius:18, marginBottom:16, overflow:"hidden", boxShadow:`0 4px 20px ${color}22`, border:`1.5px solid ${border}` }}>
+    <div style={{ background:`linear-gradient(90deg,${color},${color}CC)`, padding:"12px 22px", display:"flex", alignItems:"center", gap:10 }}>
+      <div style={{ background:"rgba(255,255,255,0.5)", borderRadius:"50%", width:28, height:28, display:"flex", alignItems:"center", justifyContent:"center", fontWeight:800, color:"#5A4A6A", fontSize:13 }}>{num}</div>
+      <span style={{ color:"#5A4A6A", fontWeight:700, fontSize:15 }}>{title}</span>
+    </div>
+    <div style={{ padding:"20px 22px" }}>{children}</div>
+  </div>
+);
+
+// ── Dashboard stat card ──────────────────────────────────────────────────
+const StatCard = ({ icon, label, value, color }) => (
+  <div style={S.stat(color)}>
+    <div style={{ fontSize:22, marginBottom:4 }}>{icon}</div>
+    <div style={{ fontSize:22, fontWeight:700, color:COLORS.text }}>{value}</div>
+    <div style={{ fontSize:12, color:COLORS.textLight, marginTop:2 }}>{label}</div>
+  </div>
+);
+
+// ── INVOICE (portrait orientation, width:height ratio 9:19 — tall & narrow) ──
+const InvoiceView = ({ loan, logoSrc, invoiceRef }) => {
+  if (!loan) return null;
+  const isInstall = loan.loanType === "installment";
+  const principal = isInstall
+    ? Number(loan.pricePerMonth||0) * Number(loan.productMonths||0)
+    : Number(loan.amount||0);
+  const interest = isInstall ? 0 : Number(loan.interestAmount||0);
+  const total = principal + interest;
+  const st = loanStatus(loan);
+
+  return (
+    <div style={{ display:"flex", justifyContent:"center", padding:"8px 0" }}>
+      <div ref={invoiceRef} style={{ width:"min(320px, 78vw)", aspectRatio:"9/14.83", maxHeight:"calc(100vh - 220px)", background:"#FFF0F7", borderRadius:18, overflow:"hidden", boxShadow:"0 8px 32px rgba(201,168,232,0.22)", border:"1.5px solid #E8D5F0", fontFamily:"'Sarabun',sans-serif", display:"flex", flexDirection:"column" }}>
+
+        {/* TOP BANNER */}
+        <div style={{ background:"linear-gradient(135deg,#C9A8E8 0%,#FFB3D1 60%,#FFE5A0 100%)", padding:"18px 16px 16px", position:"relative", overflow:"hidden", flexShrink:0 }}>
+          <div style={{ position:"absolute", top:-18, right:-18, width:90, height:90, borderRadius:"50%", background:"rgba(255,255,255,0.18)" }}/>
+          <div style={{ position:"absolute", bottom:-24, right:40, width:60, height:60, borderRadius:"50%", background:"rgba(255,255,255,0.12)" }}/>
+          <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", gap:6 }}>
+            {logoSrc
+              ? <img src={logoSrc} alt="Logo" crossOrigin="anonymous" style={{ height:40, objectFit:"contain", flexShrink:0 }}/>
+              : <div style={{ fontWeight:800, fontSize:20, color:"#fff", whiteSpace:"nowrap", flexShrink:0 }}>🌸 Smymeanx</div>
+            }
+            <div style={{ background:"rgba(255,255,255,0.55)", borderRadius:10, padding:"7px 15px", border:"1px solid rgba(255,255,255,0.7)", flexShrink:0, display:"flex", alignItems:"center", justifyContent:"center" }}>
+              <div style={{ color:"#5A4A6A", fontWeight:800, fontSize:14, whiteSpace:"nowrap", textAlign:"center" }}>ใบแจ้งหนี้</div>
+            </div>
+          </div>
+          <div style={{ marginTop:12, display:"flex", alignItems:"flex-end", justifyContent:"space-between", gap:6 }}>
+            <div style={{ minWidth:0 }}>
+              <div style={{ color:"rgba(90,74,106,0.65)", fontSize:9, fontWeight:600, whiteSpace:"nowrap" }}>เลขที่</div>
+              <div style={{ color:"#6D28D9", fontWeight:700, fontSize:12, whiteSpace:"nowrap" }}>{loan.invoiceNo}</div>
+            </div>
+            <div style={{ textAlign:"right", flexShrink:0 }}>
+              <div style={{ color:"rgba(90,74,106,0.6)", fontSize:9, whiteSpace:"nowrap" }}>วันที่</div>
+              <div style={{ color:"rgba(90,74,106,0.85)", fontSize:11, fontWeight:600, whiteSpace:"nowrap" }}>{formatDate(loan.createdAt)}</div>
+            </div>
+          </div>
+        </div>
+
+        {/* CUSTOMER + STATUS */}
+        <div style={{ background:"#FFF0F7", padding:"11px 16px", borderBottom:"1px solid #F3D5E8", flexShrink:0 }}>
+          <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-start", gap:6 }}>
+            <div style={{ minWidth:0, flex:1 }}>
+              <div style={{ fontSize:9, color:"#B07A9A", fontWeight:700, letterSpacing:0.5, textTransform:"uppercase", marginBottom:3 }}>ลูกค้า</div>
+              <div style={{ fontWeight:700, fontSize:14, color:"#5A4A6A", whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis" }}>{loan.borrowerName||"-"}</div>
+              <div style={{ fontSize:11, color:"#8B7BA8", whiteSpace:"nowrap" }}>{loan.borrowerPhone||"-"}</div>
+            </div>
+            <span style={{ display:"inline-flex", alignItems:"center", gap:4, padding:"4px 11px", borderRadius:20, fontSize:10, fontWeight:700, background:STATUS_META[st].bg, color:STATUS_META[st].fg, whiteSpace:"nowrap", flexShrink:0 }}>
+              <span style={{ width:6, height:6, borderRadius:"50%", background:STATUS_META[st].dot, display:"inline-block" }}/>
+              {STATUS_META[st].label}
+            </span>
+          </div>
+        </div>
+
+        {/* TABLE + SUMMARY */}
+        <div style={{ padding:"12px 16px", flex:1, display:"flex", flexDirection:"column", minHeight:0 }}>
+          <table style={{ width:"100%", borderCollapse:"collapse", fontSize:11, tableLayout:"fixed" }}>
+            <colgroup>
+              <col style={{ width:"50%" }}/>
+              <col style={{ width:"20%" }}/>
+              <col style={{ width:"30%" }}/>
+            </colgroup>
+            <thead>
+              <tr>
+                {[["รายละเอียด","left"],["จำนวน","center"],["รวม","right"]].map(([h,a])=>(
+                  <th key={h} style={{ background:"linear-gradient(90deg,#E9D5FF,#FBCFE8)", color:"#5A4A6A", padding:"7px 6px", textAlign:a, fontWeight:700, fontSize:10, whiteSpace:"nowrap" }}>{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {isInstall ? (
+                <tr style={{ background:"#FAFAFF" }}>
+                  <td style={{ padding:"9px 6px", borderBottom:"1px solid #E8D5F0", fontSize:11, whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis" }}>{loan.productName||"ผ่อนสินค้า"}</td>
+                  <td style={{ padding:"9px 6px", textAlign:"center", borderBottom:"1px solid #E8D5F0", whiteSpace:"nowrap" }}>{loan.productMonths||"-"} งวด</td>
+                  <td style={{ padding:"9px 6px", textAlign:"right", borderBottom:"1px solid #E8D5F0", fontWeight:700, whiteSpace:"nowrap" }}>฿{formatCurrency(loan.pricePerMonth)}/งวด</td>
+                </tr>
+              ) : (
+                <>
+                  <tr style={{ background:"#FAFAFF" }}>
+                    <td style={{ padding:"9px 6px", borderBottom:"1px solid #E8D5F0", fontSize:11, whiteSpace:"nowrap" }}>เงินต้น</td>
+                    <td style={{ padding:"9px 6px", textAlign:"center", borderBottom:"1px solid #E8D5F0", whiteSpace:"nowrap" }}>1</td>
+                    <td style={{ padding:"9px 6px", textAlign:"right", borderBottom:"1px solid #E8D5F0", fontWeight:700, whiteSpace:"nowrap" }}>฿{formatCurrency(loan.amount)}</td>
+                  </tr>
+                  {interest > 0 && (
+                    <tr>
+                      <td style={{ padding:"9px 6px", borderBottom:"1px solid #E8D5F0", fontSize:11, whiteSpace:"nowrap" }}>ดอกเบี้ย</td>
+                      <td style={{ padding:"9px 6px", textAlign:"center", borderBottom:"1px solid #E8D5F0", whiteSpace:"nowrap" }}>1</td>
+                      <td style={{ padding:"9px 6px", textAlign:"right", borderBottom:"1px solid #E8D5F0", fontWeight:700, whiteSpace:"nowrap" }}>฿{formatCurrency(interest)}</td>
+                    </tr>
+                  )}
+                </>
+              )}
+              {[1,2].map(i=>(
+                <tr key={i} style={{ height:20 }}>
+                  {[0,1,2].map(j=><td key={j} style={{ borderBottom:"1px dashed #E8D5F050" }}/>)}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
+          <div style={{ marginTop:"auto" }}>
+            <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginTop:8, background:"linear-gradient(135deg,#EDE0FA,#FFE4F0)", borderRadius:12, padding:"11px 14px", border:"1.5px solid #E8D5F0" }}>
+              <span style={{ fontWeight:700, fontSize:12, color:"#5A4A6A", whiteSpace:"nowrap" }}>ยอดรวมทั้งหมด</span>
+              <span style={{ fontWeight:800, fontSize:18, color:"#7C3AED", whiteSpace:"nowrap" }}>฿{formatCurrency(total)}</span>
+            </div>
+            <div style={{ fontSize:13, fontWeight:600, color:"#8B7BA8", marginTop:16, whiteSpace:"nowrap" }}>กำหนดชำระ: <strong style={{color:"#5A4A6A", fontSize:14, fontWeight:800}}>{loan.dueDate ? formatDate(loan.dueDate) : "-"}</strong></div>
+            {loan.notes && (
+              <div style={{ background:"#FFF7DC", borderRadius:8, padding:"8px 11px", marginTop:8, border:"1px solid #FFE5A0", fontSize:11 }}>
+                <div style={{ fontWeight:700, color:"#92400E", marginBottom:3 }}>📝 หมายเหตุ</div>
+                <div style={{ color:"#78350F" }}>{loan.notes}</div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* FOOTER: payment info */}
+        <div style={{ background:"linear-gradient(135deg,#EDE0FA,#DCF0F8)", borderTop:"1.5px solid #E8D5F0", padding:"14px 16px", flexShrink:0 }}>
+          <div style={{ fontSize:10, color:"#8B7BA8", fontWeight:700, letterSpacing:1, textTransform:"uppercase", marginBottom:7, whiteSpace:"nowrap" }}>💳 ช่องทางชำระเงิน</div>
+          <div style={{ fontWeight:800, fontSize:14, color:"#6D28D9", marginBottom:3, whiteSpace:"nowrap" }}>พร้อมเพย์ 0617065247</div>
+          <div style={{ fontSize:11, color:"#8B7BA8", marginBottom:10, whiteSpace:"nowrap" }}>สุภัสสรา ป้านภูมิ</div>
+          <div style={{ background:"#FFF7DC", border:"1px solid #FFE5A0", borderRadius:9, padding:"9px 12px", fontSize:11, color:"#713F12", lineHeight:1.6, textAlign:"center" }}>
+            กรุณาส่งสลิปทุกครั้งหลังชำระเงิน ขอบคุณค่ะ
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// ── Main App ────────────────────────────────────────────────────────────────
+function App() {
+  const [page, setPage] = useState("dashboard");
+  const [borrowers, setBorrowers] = useState(initialBorrowers);
+  const [loans, setLoans] = useState([]);
+  const [invoiceCounter, setInvoiceCounter] = useState(1);
+  const [currentLoan, setCurrentLoan] = useState({ ...emptyLoan });
+  const [showAddBorrower, setShowAddBorrower] = useState(false);
+  const [editingBorrowerId, setEditingBorrowerId] = useState(null);
+  const [newBorrower, setNewBorrower] = useState({ name: "", phone: "" });
+  const [selectedLoan, setSelectedLoan] = useState(null);
+  const [filterStatus, setFilterStatus] = useState("all");
+  const [loansDateFilter, setLoansDateFilter] = useState("all"); // all | year | month | day
+  const [loansFilterDate, setLoansFilterDate] = useState(todayISO());
+  const [dashboardScope, setDashboardScope] = useState("year");
+  const [dashboardYear, setDashboardYear] = useState(new Date().getFullYear());
+  const [dashboardMonth, setDashboardMonth] = useState(new Date().getMonth());
+  const [exporting, setExporting] = useState(null);
+  const [exportError, setExportError] = useState("");
+  const [logoSrc, setLogoSrc] = useState("");
+  const [attemptedSubmit, setAttemptedSubmit] = useState(false);
+  const [reminderWindow, setReminderWindow] = useState(7);
+  const [justCreated, setJustCreated] = useState(false);
+  const [saveImageUrl, setSaveImageUrl] = useState("");
+  const [saveImageName, setSaveImageName] = useState("");
+  const [editingLoan, setEditingLoan] = useState(null); // loan object being edited, or null
+  const [deleteConfirmLoan, setDeleteConfirmLoan] = useState(null); // loan pending delete confirmation
+  const invoiceRef = useRef(null);
+  const logoInputRef = useRef(null);
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem("smyx_data_v1");
+      if (raw) {
+        const s = JSON.parse(raw);
+        if (s.borrowers) setBorrowers(s.borrowers);
+        if (s.loans) setLoans(s.loans);
+        if (s.logoSrc) setLogoSrc(s.logoSrc);
+        if (s.invoiceCounter) setInvoiceCounter(s.invoiceCounter);
+      }
+    } catch(e){}
+  }, []);
+  useEffect(() => {
+    try {
+      localStorage.setItem("smyx_data_v1", JSON.stringify({ borrowers, loans, logoSrc, invoiceCounter }));
+    } catch(e){}
+  }, [borrowers, loans, logoSrc, invoiceCounter]);
+
+  const availableYears = Array.from(new Set([new Date().getFullYear(), ...loans.map(l => new Date(l.createdAt).getFullYear())])).sort((a,b)=>b-a);
+  const monthNames = ["มกราคม","กุมภาพันธ์","มีนาคม","เมษายน","พฤษภาคม","มิถุนายน","กรกฎาคม","สิงหาคม","กันยายน","ตุลาคม","พฤศจิกายน","ธันวาคม"];
+
+  const scopedLoans = loans.filter(l => {
+    if (dashboardScope === "all") return true;
+    const d = new Date(l.createdAt);
+    if (dashboardScope === "year") return d.getFullYear() === dashboardYear;
+    return d.getFullYear() === dashboardYear && d.getMonth() === dashboardMonth;
+  });
+
+  // แยก 2 หมวด
+  const cashLoans = scopedLoans.filter(l => l.loanType === "cash");
+  const installLoans = scopedLoans.filter(l => l.loanType === "installment");
+
+  // stats เงินกู้
+  const cashLent = cashLoans.reduce((s,l) => s + Number(l.amount||0), 0);
+  const cashInterest = cashLoans.reduce((s,l) => s + Number(l.interestAmount||0), 0);
+  const cashShopeeCost = cashLoans.reduce((s,l) => s + (l.fundSource==="shopee" ? Number(l.shopeeInterest||0) : 0), 0);
+  const cashProfit = cashInterest - cashShopeeCost;
+
+  // stats ผ่อนสินค้า
+  const installTotal = installLoans.reduce((s,l) => s + (Number(l.pricePerMonth||0)*Number(l.productMonths||0)), 0);
+  const installShopeeCost = installLoans.reduce((s,l) => s + Number(l.shopeeProductInterest||0), 0);
+  const installInterest = installShopeeCost > 0 ? installTotal - installShopeeCost : 0; // กำไรก่อนหัก = ยอดผ่อน - ต้นทุน
+  const installProfit = installTotal - installShopeeCost;
+
+  function nextInvoiceNo(counter) {
+    return `INV-${String(counter).padStart(3, "0")}`;
+  }
+
+  function handleCreateLoan() {
+    setAttemptedSubmit(true);
+    if (!canSubmit) return;
+    const invoiceNo = nextInvoiceNo(invoiceCounter);
+    const loan = {
+      ...currentLoan,
+      id: Date.now(),
+      invoiceNo,
+      createdAt: new Date().toISOString(),
+      ...(currentLoan.loanType === "installment" ? {
+        amount: (Number(currentLoan.pricePerMonth||0) * Number(currentLoan.productMonths||0)).toFixed(2),
+      } : {})
+    };
+    setLoans(prev => [loan, ...prev]);
+    setInvoiceCounter(c => c + 1);
+    setSelectedLoan(loan);
+    setCurrentLoan({ ...emptyLoan });
+    setAttemptedSubmit(false);
+    setJustCreated(true);
+    setPage("invoice");
+  }
+
+  // ── Edit existing loan ────────────────────────────────────────────────────
+  function openEditLoan(loan) {
+    setEditingLoan({ ...loan });
+  }
+  function saveEditedLoan() {
+    if (!editingLoan) return;
+    const updated = {
+      ...editingLoan,
+      ...(editingLoan.loanType === "installment" ? {
+        amount: (Number(editingLoan.pricePerMonth||0) * Number(editingLoan.productMonths||0)).toFixed(2),
+      } : {})
+    };
+    setLoans(prev => prev.map(l => l.id === updated.id ? updated : l));
+    // keep selectedLoan in sync if it's the one being viewed on the invoice page
+    if (selectedLoan?.id === updated.id) setSelectedLoan(updated);
+    setEditingLoan(null);
+  }
+
+  // ── Delete loan (with confirmation) ─────────────────────────────────────
+  function requestDeleteLoan(loan) {
+    setDeleteConfirmLoan(loan);
+  }
+  function confirmDeleteLoan() {
+    if (!deleteConfirmLoan) return;
+    setLoans(prev => prev.filter(l => l.id !== deleteConfirmLoan.id));
+    if (selectedLoan?.id === deleteConfirmLoan.id) setSelectedLoan(null);
+    setDeleteConfirmLoan(null);
+  }
+
+
+  function handleBorrowerSelect(e) {
+    const id = Number(e.target.value);
+    if (id === -1) { setEditingBorrowerId(null); setNewBorrower({ name:"", phone:"" }); setShowAddBorrower(true); return; }
+    const b = borrowers.find(b => b.id === id);
+    if (b) setCurrentLoan(p => ({ ...p, borrowerId: b.id, borrowerName: b.name, borrowerPhone: b.phone }));
+  }
+  function saveBorrower() {
+    if (!newBorrower.name.trim()) return;
+    if (editingBorrowerId) {
+      setBorrowers(prev => prev.map(b => b.id===editingBorrowerId ? { ...b, name:newBorrower.name, phone:newBorrower.phone } : b));
+      if (currentLoan.borrowerId === editingBorrowerId) {
+        setCurrentLoan(p => ({ ...p, borrowerName: newBorrower.name, borrowerPhone: newBorrower.phone }));
+      }
+    } else {
+      const b = { id: Date.now(), name:newBorrower.name, phone:newBorrower.phone, active:true };
+      setBorrowers(prev => [...prev, b]);
+      setCurrentLoan(p => ({ ...p, borrowerId: b.id, borrowerName: b.name, borrowerPhone: b.phone }));
+    }
+    setNewBorrower({ name: "", phone: "" }); setShowAddBorrower(false); setEditingBorrowerId(null);
+  }
+  function deleteBorrower(id) {
+    // soft remove from active list only; historical loans already store name/phone snapshot, unaffected
+    setBorrowers(prev => prev.filter(b => b.id !== id));
+    if (currentLoan.borrowerId === id) setCurrentLoan(p => ({ ...p, borrowerId:"", borrowerName:"", borrowerPhone:"" }));
+  }
+
+  function exportExcel(list) {
+    const rows = (list||loans).map(l => {
+      const st = STATUS_META[loanStatus(l)].label;
+      if (l.loanType === "installment") {
+        const total = Number(l.pricePerMonth||0)*Number(l.productMonths||0);
+        return [l.invoiceNo, l.borrowerName, l.borrowerPhone, "ผ่อนสินค้า", l.productName, l.productMonths, l.pricePerMonth, total, "-", l.shopeeProductInterest||0, total-(Number(l.shopeeProductInterest||0)), l.createdAt?.split("T")[0], l.dueDate||"-", st];
+      }
+      const net = Number(l.interestAmount||0)-(l.fundSource==="shopee"?Number(l.shopeeInterest||0):0);
+      return [l.invoiceNo, l.borrowerName, l.borrowerPhone, "เงินกู้", l.amount, l.months, "-", Number(l.amount||0)+Number(l.interestAmount||0), l.interestAmount||0, l.fundSource==="shopee"?l.shopeeInterest||0:0, net, l.createdAt?.split("T")[0], l.dueDate||"-", st];
+    });
+    const h = ["เลขที่","ชื่อ","เบอร์","ประเภท","สินค้า/จำนวนเงิน","งวด","ราคา/งวด","ยอดรวม","ดอกเบี้ย/กำไรได้","ต้นทุน Shopee","กำไรสุทธิ","วันที่","กำหนดชำระ","สถานะ"];
+    const csv = [h,...rows].map(r=>r.map(c=>`"${String(c).replace(/"/g,'""')}"`).join(",")).join("\n");
+    const blob = new Blob(["\ufeff"+csv],{type:"text/csv;charset=utf-8;"});
+    dlBlob(blob, `smymeanx-${new Date().toISOString().split("T")[0]}.csv`);
+  }
+
+  async function downloadImage() {
+    if (!selectedLoan) return;
+    setExportError(""); setExporting("image");
+    try {
+      const canvas = drawInvoiceToCanvas(selectedLoan, null);
+      const filename = `${selectedLoan.invoiceNo || "invoice"}.png`;
+
+      // Get PNG as Blob (toBlob is async but fast — canvas was already drawn synchronously above)
+      const blob = await new Promise((resolve, reject) => {
+        canvas.toBlob(b => b ? resolve(b) : reject(new Error("toBlob failed")), "image/png");
+      });
+
+      // PRIMARY PATH — iOS Safari 15+ / most modern mobile browsers:
+      // navigator.share with a file attachment opens the native share sheet,
+      // which includes "Save Image" / "Save to Photos". This is the only
+      // reliable way to save a generated image to the Photos app on iOS,
+      // since iOS Safari does not support the `download` attribute.
+      let shared = false;
+      if (typeof navigator.share === "function") {
+        try {
+          const file = new File([blob], filename, { type: "image/png" });
+          const canShareFiles = typeof navigator.canShare !== "function" || navigator.canShare({ files: [file] });
+          if (canShareFiles) {
+            await navigator.share({ files: [file], title: filename });
+            shared = true;
+          }
+        } catch (shareErr) {
+          // AbortError = user cancelled the share sheet themselves — treat as success, not error
+          if (shareErr?.name === "AbortError") { shared = true; }
+          // any other error (e.g. share API present but file sharing unsupported) → fall through
+        }
+      }
+
+      if (shared) { setExporting(null); return; }
+
+      // FALLBACK PATH — desktop browsers & Android Chrome support `download` directly:
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl; a.download = filename;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+
+      // ALSO open a save-modal with the image so iOS users on older Safari
+      // (no Web Share file support) can long-press → "Add to Photos".
+      // This path is guaranteed to work on every iOS Safari version.
+      setSaveImageUrl(canvas.toDataURL("image/png"));
+      setSaveImageName(filename);
+    } catch (err) {
+      setExportError(`สร้างรูปไม่สำเร็จ: ${err?.message || "ไม่ทราบสาเหตุ"}`);
+    } finally {
+      setExporting(null);
+    }
+  }
+
+  // ── Loans list: sort newest first + date filter ──────────────────────────
+  const filteredLoans = useMemo(() => {
+    let list = [...loans].sort((a,b) => new Date(b.createdAt) - new Date(a.createdAt));
+    if (filterStatus !== "all") list = list.filter(l => loanStatus(l) === filterStatus);
+    if (loansDateFilter !== "all") {
+      const fd = new Date(loansFilterDate);
+      list = list.filter(l => {
+        const d = new Date(l.createdAt);
+        if (loansDateFilter === "year") return d.getFullYear() === fd.getFullYear();
+        if (loansDateFilter === "month") return d.getFullYear() === fd.getFullYear() && d.getMonth() === fd.getMonth();
+        if (loansDateFilter === "day") return d.toDateString() === fd.toDateString();
+        return true;
+      });
+    }
+    return list;
+  }, [loans, filterStatus, loansDateFilter, loansFilterDate]);
+
+  // ── Notifications: loans due within reminderWindow days, unpaid ─────────
+  const upcomingReminders = useMemo(() => {
+    return loans
+      .filter(l => !l.paid && l.dueDate)
+      .map(l => ({ ...l, _daysLeft: daysUntil(l.dueDate) }))
+      .filter(l => l._daysLeft <= reminderWindow)
+      .sort((a,b) => a._daysLeft - b._daysLeft);
+  }, [loans, reminderWindow]);
+
+  // required-field validation
+  const missing = {
+    borrowerName: !currentLoan.borrowerName,
+    amount: currentLoan.loanType === "cash" && !currentLoan.amount,
+    productName: currentLoan.loanType === "installment" && !currentLoan.productName,
+    productMonths: currentLoan.loanType === "installment" && !currentLoan.productMonths,
+    pricePerMonth: currentLoan.loanType === "installment" && !currentLoan.pricePerMonth,
+    dueDate: !currentLoan.dueDate,
+  };
+  const canSubmit = !Object.values(missing).some(Boolean);
+  const showErr = (key) => attemptedSubmit && missing[key];
+
+  return (
+    <div style={S.app}>
+      <style>{`@import url('https://fonts.googleapis.com/css2?family=Sarabun:wght@400;600;700;800&display=swap');`}</style>
+
+      <nav style={S.nav}>
+        <div style={S.navBrand} onClick={()=>setPage("dashboard")}>🌸 Smymeanx</div>
+        {["dashboard","new","loans","reminders","invoice"].map(p=>(
+          <button key={p} style={S.navBtn(page===p)} onClick={()=>setPage(p)}>
+            {{dashboard:"📊 แดชบอร์ด",new:"➕ ออกใบแจ้งหนี้",loans:"📋 รายการ",reminders:"🔔 แจ้งเตือน",invoice:"🧾 ใบแจ้งหนี้"}[p]}
+            {p==="reminders" && upcomingReminders.length > 0 && <span style={S.navBadge}>{upcomingReminders.length}</span>}
+          </button>
+        ))}
+      </nav>
+
+      <div style={S.wrap}>
+
+        {/* ══ DASHBOARD ══════════════════════════════════════════════════════ */}
+        {page==="dashboard" && (
+          <div>
+            <h2 style={{ fontSize:22, fontWeight:800, marginBottom:4, background:"linear-gradient(135deg,#FFB3D1,#C9A8E8)", WebkitBackgroundClip:"text", WebkitTextFillColor:"transparent" }}>แดชบอร์ด Smymeanx 🌸</h2>
+            <p style={{ color:COLORS.textLight, marginBottom:16 }}>ภาพรวมธุรกิจสินเชื่อส่วนตัว</p>
+
+            {/* Scope selector */}
+            <div style={{ display:"flex", gap:8, marginBottom:14, flexWrap:"wrap", alignItems:"center" }}>
+              {[{v:"all",l:"ทั้งหมด"},{v:"year",l:"รายปี"},{v:"month",l:"รายเดือน"}].map(o=>(
+                <button key={o.v} style={dashboardScope===o.v?S.btn(COLORS.purple):S.btnO} onClick={()=>setDashboardScope(o.v)}>{o.l}</button>
+              ))}
+              {(dashboardScope==="year"||dashboardScope==="month") && (
+                <select style={{...S.sel,width:"auto",padding:"8px 12px"}} value={dashboardYear} onChange={e=>setDashboardYear(Number(e.target.value))}>
+                  {availableYears.map(y=><option key={y} value={y}>ปี {y+543}</option>)}
+                </select>
+              )}
+              {dashboardScope==="month" && (
+                <select style={{...S.sel,width:"auto",padding:"8px 12px"}} value={dashboardMonth} onChange={e=>setDashboardMonth(Number(e.target.value))}>
+                  {monthNames.map((m,i)=><option key={m} value={i}>{m}</option>)}
+                </select>
+              )}
+            </div>
+            <div style={{ fontSize:13, color:COLORS.textLight, marginBottom:20 }}>
+              {dashboardScope==="all"&&"ทั้งหมด"}{dashboardScope==="year"&&`ปี ${dashboardYear+543}`}{dashboardScope==="month"&&`${monthNames[dashboardMonth]} ${dashboardYear+543}`}
+              {" · "}{scopedLoans.length} รายการ
+            </div>
+
+            {/* ── หมวด 1: ภาพรวมทั้งหมด (รวม 2 หมวด) ── */}
+            <div style={{ background:"linear-gradient(135deg,#EDE0FA,#FFE4F0,#DCF0F8)", borderRadius:16, padding:"18px 20px", marginBottom:16, border:"1.5px solid #E8D5F0" }}>
+              <div style={{ fontSize:16, fontWeight:800, color:COLORS.text, marginBottom:14, display:"flex", alignItems:"center", gap:8 }}>
+                🌸 ภาพรวมทั้งหมด
+                <span style={{ fontSize:12, fontWeight:600, color:COLORS.textLight }}>(ปล่อยเงินกู้ + ผ่อนสินค้า · {scopedLoans.length} รายการ)</span>
+              </div>
+              <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(160px,1fr))", gap:12 }}>
+                <StatCard icon="💵" label="ยอดรวมทั้งหมด" value={`฿${formatCurrency(cashLent + installTotal)}`} color={COLORS.pink}/>
+                <StatCard icon="🛒" label="ต้นทุน Shopee รวม" value={`฿${formatCurrency(cashShopeeCost + installShopeeCost)}`} color={COLORS.blue}/>
+                <StatCard icon="✨" label="กำไรสุทธิรวม" value={`฿${formatCurrency(cashProfit + installProfit)}`} color={COLORS.yellow}/>
+              </div>
+            </div>
+
+            {/* ── หมวด 2: ปล่อยเงินกู้ ── */}
+            <div style={{ background:"linear-gradient(135deg,#FFE4F0,#EDE0FA)", borderRadius:16, padding:"18px 20px", marginBottom:16, border:"1.5px solid #E8D5F0" }}>
+              <div style={{ fontSize:16, fontWeight:800, color:COLORS.text, marginBottom:14, display:"flex", alignItems:"center", gap:8 }}>
+                💰 ปล่อยเงินกู้
+                <span style={{ fontSize:12, fontWeight:600, color:COLORS.textLight }}>({cashLoans.length} รายการ)</span>
+              </div>
+              <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(160px,1fr))", gap:12 }}>
+                <StatCard icon="💵" label="เงินปล่อยกู้รวม" value={`฿${formatCurrency(cashLent)}`} color={COLORS.pink}/>
+                <StatCard icon="📈" label="ดอกเบี้ยได้รับ" value={`฿${formatCurrency(cashInterest)}`} color={COLORS.purple}/>
+                <StatCard icon="🛒" label="ต้นทุน Shopee" value={`฿${formatCurrency(cashShopeeCost)}`} color={COLORS.blue}/>
+                <StatCard icon="✨" label="กำไรสุทธิ" value={`฿${formatCurrency(cashProfit)}`} color={COLORS.yellow}/>
+              </div>
+            </div>
+
+            {/* ── หมวด 3: ผ่อนสินค้า ── */}
+            <div style={{ background:"linear-gradient(135deg,#DCFAEE,#DCF0F8)", borderRadius:16, padding:"18px 20px", marginBottom:20, border:"1.5px solid #A8E8C8" }}>
+              <div style={{ fontSize:16, fontWeight:800, color:COLORS.text, marginBottom:14, display:"flex", alignItems:"center", gap:8 }}>
+                🛍️ ผ่อนสินค้า
+                <span style={{ fontSize:12, fontWeight:600, color:COLORS.textLight }}>({installLoans.length} รายการ)</span>
+              </div>
+              <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(160px,1fr))", gap:12 }}>
+                <StatCard icon="📦" label="ยอดผ่อนรวม" value={`฿${formatCurrency(installTotal)}`} color={COLORS.green}/>
+                <StatCard icon="📈" label="ดอกเบี้ยได้รับ" value={`฿${formatCurrency(installInterest)}`} color={COLORS.purple}/>
+                <StatCard icon="🛒" label="ต้นทุน Shopee" value={`฿${formatCurrency(installShopeeCost)}`} color={COLORS.blue}/>
+                <StatCard icon="✨" label="กำไรสุทธิ" value={`฿${formatCurrency(installProfit)}`} color={COLORS.yellow}/>
+              </div>
+            </div>
+
+            {/* Logo */}
+            <div style={S.card}>
+              <div style={{ fontSize:15, fontWeight:700, marginBottom:12, paddingBottom:8, borderBottom:`2px solid ${COLORS.border}` }}>โลโก้บนใบแจ้งหนี้</div>
+              <div style={{ display:"flex", alignItems:"center", gap:14, flexWrap:"wrap" }}>
+                <div style={{ width:60, height:60, borderRadius:12, border:`1.5px dashed ${COLORS.border}`, display:"flex", alignItems:"center", justifyContent:"center", overflow:"hidden", background:COLORS.pinkLight }}>
+                  {logoSrc ? <img src={logoSrc} alt="logo" style={{ maxWidth:"100%", maxHeight:"100%", objectFit:"contain" }}/> : <span style={{ fontSize:24 }}>🌸</span>}
+                </div>
+                <div style={{ flex:1, minWidth:180 }}>
+                  <div style={{ fontSize:13, color:COLORS.textLight, marginBottom:8 }}>อัปโหลดโลโก้ (PNG/JPG) แทนข้อความ Smymeanx</div>
+                  <input ref={logoInputRef} type="file" accept="image/*" onChange={e=>{const f=e.target.files?.[0];if(!f)return;const r=new FileReader();r.onload=()=>setLogoSrc(r.result);r.readAsDataURL(f);}} style={{ display:"none" }}/>
+                  <div style={{ display:"flex", gap:8 }}>
+                    <button style={S.btnO} onClick={()=>logoInputRef.current?.click()}>เลือกไฟล์</button>
+                    {logoSrc && <button style={{...S.btnO,borderColor:"#F87171",color:"#DC2626"}} onClick={()=>setLogoSrc("")}>ลบ</button>}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ══ NEW LOAN ═══════════════════════════════════════════════════════ */}
+        {page==="new" && (
+          <div style={{ maxWidth:780, margin:"0 auto" }}>
+            <div style={{ background:"linear-gradient(135deg,#C9A8E8 0%,#FFB3D1 60%,#FFE5A0 100%)", borderRadius:20, padding:"24px 28px", marginBottom:24, position:"relative", overflow:"hidden" }}>
+              <div style={{ position:"absolute", top:-20, right:-20, width:120, height:120, borderRadius:"50%", background:"rgba(255,255,255,0.18)" }}/>
+              <div style={{ fontSize:28, fontWeight:800, color:"#5A4A6A" }}>🧾 ออกใบแจ้งหนี้ใหม่</div>
+              <div style={{ fontSize:13, color:"rgba(90,74,106,0.65)", marginTop:4 }}>กรอกข้อมูลให้ครบแล้วกดออกใบด้านล่าง</div>
+            </div>
+
+            {/* STEP 1: ข้อมูลใบ */}
+            <StepBox num="1" title="📄 ข้อมูลใบแจ้งหนี้" color="#C9A8E8" border="#E8D5F0">
+              <div style={S.g2}>
+                <div style={S.fg}>
+                  <label style={{...S.label,color:"#7C3AED"}}>เลขที่ใบแจ้งหนี้ (อัตโนมัติ)</label>
+                  <input style={{...S.input(false),borderColor:"#C4B5FD", background:"#F5F3FF", color:"#7C3AED", fontWeight:700}} value={nextInvoiceNo(invoiceCounter)} readOnly/>
+                </div>
+                <div style={S.fg}>
+                  <label style={{...S.label,color:"#7C3AED"}}>วันที่ออกใบ</label>
+                  <input type="date" style={{...S.input(false),borderColor:"#C4B5FD"}} value={currentLoan.startDate} onChange={e=>setCurrentLoan(p=>({...p,startDate:e.target.value}))}/>
+                </div>
+              </div>
+            </StepBox>
+
+            {/* STEP 2: ผู้กู้ */}
+            <StepBox num="2" title="👤 ข้อมูลผู้กู้/ผู้ผ่อน" color="#FFB3D1" border="#FFE4F0">
+              <div style={S.fg}>
+                <label style={{...S.label,color:"#DB2777"}}>เลือกลูกค้า<Star/></label>
+                <select style={{...S.sel,borderColor:showErr("borrowerName")?"#E74C3C":"#FBCFE8",borderWidth:2, background:showErr("borrowerName")?"#FFF5F5":"#fff"}} value={currentLoan.borrowerId} onChange={handleBorrowerSelect}>
+                  <option value="">-- เลือกลูกค้า --</option>
+                  {borrowers.map(b=><option key={b.id} value={b.id}>{b.name} ({b.phone})</option>)}
+                  <option value={-1}>➕ เพิ่มใหม่</option>
+                </select>
+                {showErr("borrowerName") && <div style={{color:"#E74C3C",fontSize:12,marginTop:4}}>* กรุณาเลือกลูกค้า</div>}
+              </div>
+              {currentLoan.borrowerName && (
+                <div style={{ background:"linear-gradient(135deg,#FFF0F7,#FFE4F0)", borderRadius:12, padding:"12px 16px", display:"flex", alignItems:"center", gap:12, border:"1.5px solid #FFD6E8" }}>
+                  <div style={{ background:"linear-gradient(135deg,#FFB3D1,#FFC8E0)", borderRadius:"50%", width:40, height:40, display:"flex", alignItems:"center", justifyContent:"center", fontSize:18, flexShrink:0 }}>👤</div>
+                  <div style={{ flex:1, minWidth:0 }}>
+                    <div style={{ fontWeight:700, color:"#5A4A6A" }}>{currentLoan.borrowerName}</div>
+                    <div style={{ fontSize:12, color:"#8B7BA8" }}>{currentLoan.borrowerPhone}</div>
+                  </div>
+                  <button style={{...S.btnO,fontSize:11,padding:"4px 10px",flexShrink:0}}
+                    onClick={()=>{const b=borrowers.find(x=>x.id===currentLoan.borrowerId);setNewBorrower({name:b?.name||currentLoan.borrowerName,phone:b?.phone||currentLoan.borrowerPhone});setEditingBorrowerId(currentLoan.borrowerId);setShowAddBorrower(true);}}>
+                    ✏️ แก้ไข
+                  </button>
+                  <div style={{ background:"#FFE4F0", border:"1px solid #FFB3D1", borderRadius:20, padding:"3px 12px", fontSize:11, color:"#C9A8E8", fontWeight:700, flexShrink:0 }}>✓ เลือกแล้ว</div>
+                </div>
+              )}
+              <div style={{ marginTop:12 }}>
+                <button style={{...S.btnO, fontSize:12}} onClick={()=>setPage("borrowers")}>👥 จัดการรายชื่อลูกค้าทั้งหมด</button>
+              </div>
+            </StepBox>
+
+            {/* STEP 3: ประเภท */}
+            <StepBox num="3" title="🔖 ประเภทรายการ" color="#A8D8EA" border="#DCF0F8">
+              <div style={{ display:"flex", gap:12 }}>
+                {[{v:"cash",icon:"💰",label:"ปล่อยเงินกู้"},{v:"installment",icon:"🛍️",label:"ผ่อนสินค้า"}].map(o=>(
+                  <button key={o.v} onClick={()=>setCurrentLoan(p=>({...p,loanType:o.v}))}
+                    style={{ flex:1, padding:"16px 0", borderRadius:14, border:`2.5px solid ${currentLoan.loanType===o.v?"#0284C7":"#E5E7EB"}`, background:currentLoan.loanType===o.v?"#E0F2FE":"#fff", color:currentLoan.loanType===o.v?"#0284C7":"#9CA3AF", fontWeight:700, fontSize:15, cursor:"pointer", fontFamily:"inherit", transition:"all 0.15s" }}>
+                    <div style={{ fontSize:28, marginBottom:6 }}>{o.icon}</div>
+                    {o.label}
+                  </button>
+                ))}
+              </div>
+            </StepBox>
+
+            {/* STEP 4A: เงินกู้ */}
+            {currentLoan.loanType==="cash" && (
+              <StepBox num="4" title="💰 รายละเอียดเงินกู้" color="#A8D8EA" border="#DCF0F8">
+                <div style={S.g2}>
+                  <div style={S.fg}>
+                    <label style={{...S.label,color:"#0284C7"}}>จำนวนเงินกู้ (บาท)<Star/></label>
+                    <div style={{ position:"relative" }}>
+                      <span style={{ position:"absolute", left:12, top:"50%", transform:"translateY(-50%)", color:"#0284C7", fontWeight:700 }}>฿</span>
+                      <input type="number" style={{...S.input(showErr("amount")),borderColor:showErr("amount")?"#E74C3C":"#BAE6FD",borderWidth:2,paddingLeft:26}} value={currentLoan.amount} onChange={e=>setCurrentLoan(p=>({...p,amount:e.target.value}))} placeholder="10,000"/>
+                    </div>
+                    {showErr("amount") && <div style={{color:"#E74C3C",fontSize:12,marginTop:4}}>* กรุณากรอกจำนวนเงินกู้</div>}
+                  </div>
+                  <div style={S.fg}>
+                    <label style={{...S.label,color:"#0284C7"}}>ดอกเบี้ย (%)</label>
+                    <div style={{ position:"relative" }}>
+                      <input type="number" style={{...S.input(false),borderColor:"#BAE6FD",borderWidth:2,paddingRight:32}} value={currentLoan.interestRate}
+                        onChange={e=>{const r=e.target.value;const amt=(Number(currentLoan.amount)*Number(r)/100).toFixed(2);setCurrentLoan(p=>({...p,interestRate:r,interestAmount:amt}));}} placeholder="5"/>
+                      <span style={{ position:"absolute", right:12, top:"50%", transform:"translateY(-50%)", color:"#0284C7", fontWeight:700 }}>%</span>
+                    </div>
+                  </div>
+                  <div style={S.fg}>
+                    <label style={{...S.label,color:"#0284C7"}}>ดอกเบี้ย (บาท)</label>
+                    <div style={{ position:"relative" }}>
+                      <span style={{ position:"absolute", left:12, top:"50%", transform:"translateY(-50%)", color:"#0284C7", fontWeight:700 }}>฿</span>
+                      <input type="number" style={{...S.input(false),borderColor:"#BAE6FD",borderWidth:2,paddingLeft:26}} value={currentLoan.interestAmount} onChange={e=>setCurrentLoan(p=>({...p,interestAmount:e.target.value}))} placeholder="อัตโนมัติ"/>
+                    </div>
+                  </div>
+                  <div style={S.fg}>
+                    <label style={{...S.label,color:"#0284C7"}}>กำหนดชำระ<Star/></label>
+                    <input type="date" style={{...S.input(showErr("dueDate")),borderColor:showErr("dueDate")?"#E74C3C":"#BAE6FD",borderWidth:2}} value={currentLoan.dueDate} onChange={e=>setCurrentLoan(p=>({...p,dueDate:e.target.value}))}/>
+                    {showErr("dueDate") && <div style={{color:"#E74C3C",fontSize:12,marginTop:4}}>* กรุณาเลือกวันกำหนดชำระ</div>}
+                  </div>
+                </div>
+                {/* แหล่งเงิน */}
+                <div style={S.fg}>
+                  <label style={{...S.label,color:"#0284C7"}}>แหล่งที่มาของเงิน (เก็บหลังบ้าน)</label>
+                  <div style={{ display:"flex", gap:8 }}>
+                    {[{v:"own",l:"💵 เงินส่วนตัว"},{v:"shopee",l:"🛒 Shopee"}].map(o=>(
+                      <button key={o.v} onClick={()=>setCurrentLoan(p=>({...p,fundSource:o.v}))}
+                        style={{ flex:1, padding:"10px 0", borderRadius:10, border:`2px solid ${currentLoan.fundSource===o.v?"#0284C7":"#E5E7EB"}`, background:currentLoan.fundSource===o.v?"#E0F2FE":"#fff", color:currentLoan.fundSource===o.v?"#0284C7":"#9CA3AF", fontWeight:700, fontSize:13, cursor:"pointer", fontFamily:"inherit" }}>{o.l}</button>
+                    ))}
+                  </div>
+                </div>
+                {currentLoan.fundSource==="shopee" && (
+                  <div style={{ background:"linear-gradient(135deg,#FFF7ED,#FFEDD5)", borderRadius:12, padding:16, border:"2px solid #FED7AA" }}>
+                    <div style={{ fontWeight:700, fontSize:13, marginBottom:10, color:"#C2410C" }}>
+                      <span style={{ background:"#EA580C", color:"#fff", borderRadius:6, padding:"2px 8px", fontSize:11, marginRight:6 }}>PRIVATE</span>
+                      ต้นทุน Shopee — ไม่โชว์ในใบ
+                    </div>
+                    <div style={{ position:"relative" }}>
+                      <span style={{ position:"absolute", left:12, top:"50%", transform:"translateY(-50%)", color:"#C2410C", fontWeight:700 }}>฿</span>
+                      <input type="number" style={{...S.input(false),borderColor:"#FED7AA",borderWidth:2,paddingLeft:26}} value={currentLoan.shopeeInterest} onChange={e=>setCurrentLoan(p=>({...p,shopeeInterest:e.target.value}))} placeholder="0"/>
+                    </div>
+                    {currentLoan.interestAmount && currentLoan.shopeeInterest && (
+                      <div style={{ background:"#DCFCE7", border:"1.5px solid #86EFAC", borderRadius:10, padding:"10px 14px", display:"flex", justifyContent:"space-between", alignItems:"center", marginTop:10 }}>
+                        <span style={{ color:"#166534", fontWeight:600, fontSize:13 }}>✨ กำไรสุทธิ</span>
+                        <span style={{ color:"#15803D", fontWeight:800, fontSize:18 }}>฿{formatCurrency(Number(currentLoan.interestAmount)-Number(currentLoan.shopeeInterest))}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </StepBox>
+            )}
+
+            {/* STEP 4B: ผ่อนสินค้า */}
+            {currentLoan.loanType==="installment" && (
+              <StepBox num="4" title="🛍️ รายละเอียดการผ่อน" color="#A8E8C8" border="#DCFAEE">
+                <div style={S.g2}>
+                  <div style={{...S.fg, gridColumn:"1/-1"}}>
+                    <label style={{...S.label,color:"#059669"}}>ชื่อสินค้าที่ผ่อน<Star/></label>
+                    <input style={{...S.input(showErr("productName")),borderColor:showErr("productName")?"#E74C3C":"#6EE7B7",borderWidth:2}} value={currentLoan.productName} onChange={e=>setCurrentLoan(p=>({...p,productName:e.target.value}))} placeholder="เช่น iPhone 16 Pro, TV Samsung..."/>
+                    {showErr("productName") && <div style={{color:"#E74C3C",fontSize:12,marginTop:4}}>* กรุณากรอกชื่อสินค้า</div>}
+                  </div>
+                  <div style={S.fg}>
+                    <label style={{...S.label,color:"#059669"}}>จำนวนงวด (เดือน)<Star/></label>
+                    <input type="number" style={{...S.input(showErr("productMonths")),borderColor:showErr("productMonths")?"#E74C3C":"#6EE7B7",borderWidth:2}} value={currentLoan.productMonths}
+                      onChange={e=>{const m=e.target.value;setCurrentLoan(p=>({...p,productMonths:m,totalProductPrice:(Number(p.pricePerMonth||0)*Number(m||0)).toFixed(2)}));}} placeholder="12"/>
+                    {showErr("productMonths") && <div style={{color:"#E74C3C",fontSize:12,marginTop:4}}>* กรุณากรอกจำนวนงวด</div>}
+                  </div>
+                  <div style={S.fg}>
+                    <label style={{...S.label,color:"#059669"}}>ราคา/งวด (บาท)<Star/></label>
+                    <div style={{ position:"relative" }}>
+                      <span style={{ position:"absolute", left:12, top:"50%", transform:"translateY(-50%)", color:"#059669", fontWeight:700 }}>฿</span>
+                      <input type="number" style={{...S.input(showErr("pricePerMonth")),borderColor:showErr("pricePerMonth")?"#E74C3C":"#6EE7B7",borderWidth:2,paddingLeft:26}} value={currentLoan.pricePerMonth}
+                        onChange={e=>{const pm=e.target.value;setCurrentLoan(p=>({...p,pricePerMonth:pm,totalProductPrice:(Number(pm||0)*Number(p.productMonths||0)).toFixed(2)}));}} placeholder="2,500"/>
+                    </div>
+                    {showErr("pricePerMonth") && <div style={{color:"#E74C3C",fontSize:12,marginTop:4}}>* กรุณากรอกราคาต่อ่งวด</div>}
+                  </div>
+                </div>
+                {currentLoan.productMonths && currentLoan.pricePerMonth && (
+                  <div style={{ background:"linear-gradient(135deg,#DCFAEE,#D1FAE5)", border:"1.5px solid #6EE7B7", borderRadius:12, padding:"12px 16px", display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:14 }}>
+                    <span style={{ color:"#065F46", fontWeight:600 }}>ยอดรวมทั้งหมด</span>
+                    <span style={{ color:"#059669", fontWeight:800, fontSize:20 }}>฿{formatCurrency(Number(currentLoan.pricePerMonth)*Number(currentLoan.productMonths))}</span>
+                  </div>
+                )}
+                {/* กำหนดชำระ */}
+                <div style={S.fg}>
+                  <label style={{...S.label,color:"#059669"}}>กำหนดชำระ<Star/></label>
+                  <input type="date" style={{...S.input(showErr("dueDate")),borderColor:showErr("dueDate")?"#E74C3C":"#6EE7B7",borderWidth:2}} value={currentLoan.dueDate} onChange={e=>setCurrentLoan(p=>({...p,dueDate:e.target.value}))}/>
+                  {showErr("dueDate") && <div style={{color:"#E74C3C",fontSize:12,marginTop:4}}>* กรุณาเลือกวันกำหนดชำระ</div>}
+                </div>
+                {/* ต้นทุน Shopee */}
+                <div style={{ background:"linear-gradient(135deg,#FFF7ED,#FFEDD5)", borderRadius:12, padding:16, border:"2px solid #FED7AA" }}>
+                  <div style={{ fontWeight:700, fontSize:13, marginBottom:10, color:"#C2410C" }}>
+                    <span style={{ background:"#EA580C", color:"#fff", borderRadius:6, padding:"2px 8px", fontSize:11, marginRight:6 }}>PRIVATE</span>
+                    ต้นทุนดอกเบี้ย Shopee — ไม่โชว์ในใบ
+                  </div>
+                  <div style={{ position:"relative" }}>
+                    <span style={{ position:"absolute", left:12, top:"50%", transform:"translateY(-50%)", color:"#C2410C", fontWeight:700 }}>฿</span>
+                    <input type="number" style={{...S.input(false),borderColor:"#FED7AA",borderWidth:2,paddingLeft:26}} value={currentLoan.shopeeProductInterest} onChange={e=>setCurrentLoan(p=>({...p,shopeeProductInterest:e.target.value}))} placeholder="0"/>
+                  </div>
+                  {currentLoan.productMonths && currentLoan.pricePerMonth && currentLoan.shopeeProductInterest && (
+                    <div style={{ background:"#DCFCE7", border:"1.5px solid #86EFAC", borderRadius:10, padding:"10px 14px", display:"flex", justifyContent:"space-between", alignItems:"center", marginTop:10 }}>
+                      <span style={{ color:"#166534", fontWeight:600 }}>✨ กำไรสุทธิ</span>
+                      <span style={{ color:"#15803D", fontWeight:800, fontSize:18 }}>฿{formatCurrency((Number(currentLoan.pricePerMonth)*Number(currentLoan.productMonths))-Number(currentLoan.shopeeProductInterest))}</span>
+                    </div>
+                  )}
+                </div>
+              </StepBox>
+            )}
+
+            {/* STEP 5: หมายเหตุ */}
+            <StepBox num="5" title="📝 หมายเหตุ" color="#FFE5A0" border="#FFE5A0">
+              <textarea style={{...S.input(false),minHeight:80,resize:"vertical",borderColor:"#FDE68A",borderWidth:2}} value={currentLoan.notes} onChange={e=>setCurrentLoan(p=>({...p,notes:e.target.value}))} placeholder="รายละเอียดเพิ่มเติม..."/>
+            </StepBox>
+
+            {/* Bottom bar — always sticky until valid & submitted */}
+            <div style={{ height:150 }}/>
+            <div style={{ position:"fixed", left:0, right:0, bottom:0, zIndex:50, display:"flex", justifyContent:"center", padding:"0 16px 16px", pointerEvents:"none" }}>
+              <div style={{ pointerEvents:"auto", width:"100%", maxWidth:780, background:"linear-gradient(135deg,#EDE0FA,#FFE4F0)", borderRadius:20, padding:"16px 22px", boxShadow:"0 8px 32px rgba(201,168,232,0.30)", border:"1.5px solid #E8D5F0" }}>
+                {currentLoan.loanType==="cash" && currentLoan.amount ? (
+                  <div style={{ display:"flex", gap:0, marginBottom:12 }}>
+                    {[
+                      {l:"เงินต้น",v:`฿${formatCurrency(currentLoan.amount)}`,c:"#0284C7"},
+                      {l:"ดอกเบี้ย",v:`฿${formatCurrency(currentLoan.interestAmount||0)}`,c:"#DB2777"},
+                      {l:"ยอดรวม",v:`฿${formatCurrency(Number(currentLoan.amount)+Number(currentLoan.interestAmount||0))}`,c:"#7C3AED",big:true},
+                    ].map((x,i)=>(
+                      <div key={i} style={{ flex:1, textAlign:"center", padding:"0 8px", borderRight:i<2?"1px solid rgba(0,0,0,0.06)":"none" }}>
+                        <div style={{ fontSize:11, color:"#8B7BA8" }}>{x.l}</div>
+                        <div style={{ fontSize:x.big?20:15, fontWeight:800, color:x.c }}>{x.v}</div>
+                      </div>
+                    ))}
+                  </div>
+                ) : currentLoan.loanType==="installment" && currentLoan.pricePerMonth ? (
+                  <div style={{ display:"flex", gap:0, marginBottom:12 }}>
+                    {[
+                      {l:"ราคา/งวด",v:`฿${formatCurrency(currentLoan.pricePerMonth)}`,c:"#059669"},
+                      {l:"จำนวนงวด",v:`${currentLoan.productMonths||0} งวด`,c:"#059669"},
+                      {l:"ยอดรวม",v:`฿${formatCurrency(Number(currentLoan.pricePerMonth)*Number(currentLoan.productMonths||0))}`,c:"#059669",big:true},
+                    ].map((x,i)=>(
+                      <div key={i} style={{ flex:1, textAlign:"center", padding:"0 8px", borderRight:i<2?"1px solid rgba(0,0,0,0.06)":"none" }}>
+                        <div style={{ fontSize:11, color:"#8B7BA8" }}>{x.l}</div>
+                        <div style={{ fontSize:x.big?20:15, fontWeight:800, color:x.c }}>{x.v}</div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div style={{ textAlign:"center", color:"#8B7BA8", fontSize:13, marginBottom:12 }}>กรอกข้อมูลเพื่อดูสรุปยอด</div>
+                )}
+                <button
+                  style={{ width:"100%", padding:"14px 0", borderRadius:14, border:"none", background:canSubmit?"linear-gradient(135deg,#F472B6,#FBBF24)":"linear-gradient(135deg,#F8B4B4,#F3A6A6)", color:"#fff", fontSize:16, fontWeight:800, cursor:"pointer", fontFamily:"inherit", boxShadow:canSubmit?"0 4px 20px rgba(244,114,182,0.5)":"0 4px 16px rgba(231,76,60,0.3)" }}
+                  onClick={handleCreateLoan}>
+                  {canSubmit?"🧾 ออกใบแจ้งหนี้ →":"⚠️ กรุณากรอกข้อมูลให้ครบก่อนและสร้างใบแจ้งหนี้"}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ══ BORROWERS MANAGEMENT ═══════════════════════════════════════════ */}
+        {page==="borrowers" && (
+          <div style={{ maxWidth:600, margin:"0 auto" }}>
+            <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:16 }}>
+              <h2 style={{ fontSize:20, fontWeight:800 }}>👥 จัดการรายชื่อลูกค้า</h2>
+              <button style={S.btn(COLORS.purple)} onClick={()=>{setEditingBorrowerId(null);setNewBorrower({name:"",phone:""});setShowAddBorrower(true);}}>➕ เพิ่มลูกค้า</button>
+            </div>
+            <div style={{ fontSize:13, color:COLORS.textLight, marginBottom:14 }}>การลบรายชื่อจะไม่กระทบข้อมูลใบแจ้งหนี้และแดชบอร์ดที่มีอยู่ก่อนหน้า</div>
+            <div style={S.card}>
+              {borrowers.length===0 ? (
+                <div style={{ textAlign:"center", padding:24, color:COLORS.textLight }}>ไม่มีรายชื่อลูกค้า</div>
+              ) : borrowers.map(b=>(
+                <div key={b.id} style={{ display:"flex", alignItems:"center", gap:12, padding:"10px 0", borderBottom:`1px solid ${COLORS.border}80` }}>
+                  <div style={{ background:"linear-gradient(135deg,#FFB3D1,#FFC8E0)", borderRadius:"50%", width:38, height:38, display:"flex", alignItems:"center", justifyContent:"center", fontSize:16, flexShrink:0 }}>👤</div>
+                  <div style={{ flex:1, minWidth:0 }}>
+                    <div style={{ fontWeight:700, color:COLORS.text }}>{b.name}</div>
+                    <div style={{ fontSize:12, color:COLORS.textLight }}>{b.phone}</div>
+                  </div>
+                  <button style={{...S.btnO,fontSize:11,padding:"4px 10px"}} onClick={()=>{setNewBorrower({name:b.name,phone:b.phone});setEditingBorrowerId(b.id);setShowAddBorrower(true);}}>✏️ แก้ไข</button>
+                  <button style={{ background:"#FDE4E4", border:"none", borderRadius:8, padding:"4px 10px", cursor:"pointer", fontSize:11, color:"#C0392B", fontFamily:"inherit" }} onClick={()=>deleteBorrower(b.id)}>🗑️ ลบ</button>
+                </div>
+              ))}
+            </div>
+            <button style={{...S.btnO,marginTop:10}} onClick={()=>setPage("new")}>← กลับไปออกใบแจ้งหนี้</button>
+          </div>
+        )}
+
+        {/* ══ LOANS LIST ═════════════════════════════════════════════════════ */}
+        {page==="loans" && (
+          <div>
+            <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:12, flexWrap:"wrap", gap:10 }}>
+              <h2 style={{ fontSize:20, fontWeight:800, margin:0 }}>📋 รายการทั้งหมด</h2>
+              <button style={{...S.btn(COLORS.green), fontSize:13, padding:"8px 18px"}} onClick={()=>exportExcel(filteredLoans)}>
+                📊 Export Excel ({filteredLoans.length} รายการ)
+              </button>
+            </div>
+            <div style={{ display:"flex", gap:8, marginBottom:12, flexWrap:"wrap" }}>
+              {["all","pending","paid","overdue"].map(s=>(
+                <button key={s} style={filterStatus===s?S.btn(s==="all"?COLORS.purple:STATUS_META[s]?.dot||COLORS.purple):S.btnO} onClick={()=>setFilterStatus(s)}>
+                  {s==="all"?"ทั้งหมด":STATUS_META[s].label}
+                </button>
+              ))}
+            </div>
+            <div style={{ display:"flex", gap:8, marginBottom:16, flexWrap:"wrap", alignItems:"center" }}>
+              <span style={{ fontSize:13, color:COLORS.textLight, fontWeight:600 }}>มุมมองวันที่:</span>
+              {[{v:"all",l:"ทั้งหมด"},{v:"year",l:"ปี"},{v:"month",l:"เดือน"},{v:"day",l:"วัน"}].map(o=>(
+                <button key={o.v} style={loansDateFilter===o.v?S.btn(COLORS.blue):S.btnO} onClick={()=>setLoansDateFilter(o.v)}>{o.l}</button>
+              ))}
+              {loansDateFilter!=="all" && (
+                <input type="date" style={{...S.sel,width:"auto",padding:"7px 12px"}} value={loansFilterDate} onChange={e=>setLoansFilterDate(e.target.value)}/>
+              )}
+            </div>
+            <div style={S.card}>
+              <div style={{ overflowX:"auto" }}>
+                <table style={{ width:"100%", borderCollapse:"collapse", fontSize:13 }}>
+                  <thead><tr>{["เลขที่","ลูกค้า","ประเภท","รายละเอียด","ยอดรวม","วันที่ออกใบ","กำหนดชำระ","สถานะ",""].map(h=><th key={h} style={S.th}>{h}</th>)}</tr></thead>
+                  <tbody>
+                    {filteredLoans.length===0 ? (
+                      <tr><td colSpan={9} style={{ textAlign:"center", padding:40, color:COLORS.textLight }}>ไม่มีรายการ</td></tr>
+                    ) : filteredLoans.map(l=>{
+                      const tot = l.loanType==="installment"
+                        ? Number(l.pricePerMonth||0)*Number(l.productMonths||0)
+                        : Number(l.amount||0)+Number(l.interestAmount||0);
+                      const st = loanStatus(l);
+                      return (
+                        <tr key={l.id}>
+                          <td style={{...S.td,fontSize:11,color:COLORS.purple,fontWeight:600}}>{l.invoiceNo}</td>
+                          <td style={S.td}>{l.borrowerName}</td>
+                          <td style={S.td}>{l.loanType==="cash"?"💰 เงินกู้":"🛍️ ผ่อน"}</td>
+                          <td style={{...S.td,fontSize:12}}>{l.loanType==="installment"?l.productName:`฿${formatCurrency(l.amount)}`}</td>
+                          <td style={{...S.td,fontWeight:600,color:COLORS.purple}}>฿{formatCurrency(tot)}</td>
+                          <td style={{...S.td,fontSize:11}}>{formatDateShort(l.createdAt)}</td>
+                          <td style={{...S.td,fontSize:11}}>{l.dueDate?formatDateShort(l.dueDate):"-"}</td>
+                          <td style={S.td}>
+                            <span style={S.badge(st)}>
+                              <span style={{width:6,height:6,borderRadius:"50%",background:STATUS_META[st].dot,display:"inline-block"}}/>
+                              {STATUS_META[st].label}
+                            </span>
+                          </td>
+                          <td style={S.td}>
+                            <div style={{ display:"flex", gap:6, flexWrap:"wrap" }}>
+                              <button style={{...S.btnO,fontSize:11,padding:"3px 8px"}} onClick={()=>{setSelectedLoan(l);setPage("invoice");}}>ดูใบ</button>
+                              <button style={{ background:"#EDE0FA", border:"none", borderRadius:6, padding:"3px 8px", cursor:"pointer", fontSize:11, color:"#7C3AED", fontFamily:"inherit" }}
+                                onClick={()=>openEditLoan(l)}>
+                                ✏️ แก้ไข
+                              </button>
+                              <button style={{ background:"#FDE4E4", border:"none", borderRadius:6, padding:"3px 8px", cursor:"pointer", fontSize:11, color:"#C0392B", fontFamily:"inherit" }}
+                                onClick={()=>requestDeleteLoan(l)}>
+                                🗑️ ลบ
+                              </button>
+                              {!l.paid && (
+                                <button style={{ background:"#E8F5E9", border:"none", borderRadius:6, padding:"3px 8px", cursor:"pointer", fontSize:11, color:"#2E7D32", fontFamily:"inherit" }}
+                                  onClick={()=>setLoans(prev=>prev.map(x=>x.id===l.id?{...x,paid:true}:x))}>
+                                  ✓ ชำระแล้ว
+                                </button>
+                              )}
+                              {l.paid && (
+                                <button style={{ background:"#FFF7DC", border:"none", borderRadius:6, padding:"3px 8px", cursor:"pointer", fontSize:11, color:"#92600E", fontFamily:"inherit" }}
+                                  onClick={()=>setLoans(prev=>prev.map(x=>x.id===l.id?{...x,paid:false}:x))}>
+                                  ↺ ยกเลิก
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ══ REMINDERS ══════════════════════════════════════════════════════ */}
+        {page==="reminders" && (
+          <div>
+            <h2 style={{ fontSize:20, fontWeight:800, marginBottom:4 }}>🔔 แจ้งเตือนครบกำหนดชำระ</h2>
+            <p style={{ color:COLORS.textLight, marginBottom:16, fontSize:13 }}>รายการที่ยังไม่ชำระ และใกล้ครบกำหนด (ทั้งหมวดปล่อยเงินกู้และผ่อนสินค้า)</p>
+
+            <div style={{ display:"flex", gap:8, marginBottom:16, flexWrap:"wrap", alignItems:"center" }}>
+              <span style={{ fontSize:13, color:COLORS.textLight, fontWeight:600 }}>แสดงล่วงหน้า:</span>
+              {[3,7,14,30].map(d=>(
+                <button key={d} style={reminderWindow===d?S.btn(COLORS.purple):S.btnO} onClick={()=>setReminderWindow(d)}>{d} วัน</button>
+              ))}
+            </div>
+
+            {upcomingReminders.length===0 ? (
+              <div style={{ ...S.card, textAlign:"center", padding:"40px 0" }}>
+                <div style={{ fontSize:40, marginBottom:10 }}>🎉</div>
+                <div style={{ color:COLORS.textLight }}>ไม่มีรายการที่ใกล้ครบกำหนดในช่วงนี้</div>
+              </div>
+            ) : (
+              <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
+                {upcomingReminders.map(l=>{
+                  const overdue = l._daysLeft < 0;
+                  const today0 = l._daysLeft === 0;
+                  const tot = l.loanType==="installment"
+                    ? Number(l.pricePerMonth||0)*Number(l.productMonths||0)
+                    : Number(l.amount||0)+Number(l.interestAmount||0);
+                  const tone = overdue ? { bg:"linear-gradient(135deg,#FDE4E4,#FCE4E4)", border:"#F3A6A6", text:"#C0392B" }
+                    : today0 ? { bg:"linear-gradient(135deg,#FFF7DC,#FFE5A0)", border:"#F2B705", text:"#92600E" }
+                    : { bg:"#fff", border:COLORS.border, text:COLORS.text };
+                  return (
+                    <div key={l.id} style={{ background:tone.bg, border:`1.5px solid ${tone.border}`, borderRadius:14, padding:"14px 18px", display:"flex", alignItems:"center", gap:14, flexWrap:"wrap" }}>
+                      <div style={{ fontSize:24, flexShrink:0 }}>{l.loanType==="cash"?"💰":"🛍️"}</div>
+                      <div style={{ flex:1, minWidth:160 }}>
+                        <div style={{ fontWeight:700, color:COLORS.text }}>{l.borrowerName}</div>
+                        <div style={{ fontSize:12, color:COLORS.textLight }}>{l.invoiceNo} · {l.loanType==="installment"?l.productName:"เงินกู้"} · ฿{formatCurrency(tot)}</div>
+                      </div>
+                      <div style={{ textAlign:"right", flexShrink:0 }}>
+                        <div style={{ fontWeight:800, fontSize:15, color:tone.text }}>
+                          {overdue ? `เกินกำหนด ${Math.abs(l._daysLeft)} วัน` : today0 ? "ครบกำหนดวันนี้" : `อีก ${l._daysLeft} วัน`}
+                        </div>
+                        <div style={{ fontSize:11, color:COLORS.textLight }}>กำหนด {formatDate(l.dueDate)}</div>
+                      </div>
+                      <button style={{...S.btnO,fontSize:11,padding:"5px 12px",flexShrink:0}} onClick={()=>{setSelectedLoan(l);setPage("invoice");}}>ดูใบ</button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ══ INVOICE VIEW ═══════════════════════════════════════════════════ */}
+        {page==="invoice" && (
+          <div>
+            {justCreated && selectedLoan && (
+              <div style={{ background:"linear-gradient(135deg,#DCFAEE,#D1FAE5)", border:"2px solid #6EE7B7", borderRadius:16, padding:"16px 20px", marginBottom:16, display:"flex", alignItems:"center", justifyContent:"space-between", gap:12, flexWrap:"wrap" }}>
+                <div>
+                  <div style={{ fontWeight:800, fontSize:15, color:"#065F46" }}>🎉 สร้างใบแจ้งหนี้สำเร็จ!</div>
+                  <div style={{ fontSize:13, color:"#059669", marginTop:2 }}>กดดาวน์โหลดเพื่อบันทึกรูปภาพใบแจ้งหนี้</div>
+                </div>
+                <button
+                  style={{ background:"linear-gradient(135deg,#10B981,#059669)", border:"none", borderRadius:12, padding:"12px 24px", cursor:"pointer", color:"#fff", fontWeight:800, fontSize:15, fontFamily:"inherit", boxShadow:"0 4px 16px rgba(16,185,129,0.4)", flexShrink:0 }}
+                  onClick={() => { setJustCreated(false); downloadImage(); }}
+                >
+                  🖼️ ดาวน์โหลดรูปภาพ
+                </button>
+              </div>
+            )}
+            <div style={{ display:"flex", gap:10, marginBottom:10, flexWrap:"wrap" }}>
+              {loans.length>0 && (
+                <select style={{...S.sel,maxWidth:320}} value={selectedLoan?.id||""} onChange={e=>setSelectedLoan(loans.find(l=>l.id===Number(e.target.value)))}>
+                  <option value="">-- เลือกใบแจ้งหนี้ --</option>
+                  {loans.map(l=><option key={l.id} value={l.id}>{l.invoiceNo} - {l.borrowerName}</option>)}
+                </select>
+              )}
+              {selectedLoan && (
+                <button
+                  style={exporting?S.btnD:{...S.btn(COLORS.pink), fontSize:15, padding:"10px 24px"}}
+                  onClick={downloadImage}
+                  disabled={!!exporting}
+                >
+                  {exporting==="image"?"⏳ กำลังบันทึก...":"🖼️ ดาวน์โหลดรูปภาพ"}
+                </button>
+              )}
+              {selectedLoan && (
+                <button style={{...S.btnO, fontSize:13, padding:"9px 16px"}} onClick={()=>openEditLoan(selectedLoan)}>
+                  ✏️ แก้ไขใบนี้
+                </button>
+              )}
+              {selectedLoan && (
+                <button style={{ background:"#FDE4E4", border:"none", borderRadius:10, padding:"9px 16px", cursor:"pointer", fontSize:13, color:"#C0392B", fontFamily:"inherit", fontWeight:600 }} onClick={()=>requestDeleteLoan(selectedLoan)}>
+                  🗑️ ลบใบนี้
+                </button>
+              )}
+            </div>
+            {exportError && <div style={{ background:"#FEE2E2", border:"1px solid #FCA5A5", color:"#B91C1C", borderRadius:10, padding:"10px 14px", marginBottom:14, fontSize:13 }}>⚠️ {exportError}</div>}
+            {selectedLoan ? <InvoiceView loan={selectedLoan} logoSrc={logoSrc} invoiceRef={invoiceRef}/> : (
+              <div style={{ textAlign:"center", padding:"60px 0", color:COLORS.textLight }}>
+                <div style={{ fontSize:48, marginBottom:12 }}>🧾</div>
+                <div>เลือกใบแจ้งหนี้หรือออกใบใหม่</div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Add/Edit Borrower Modal */}
+      {showAddBorrower && (
+        <div style={S.mo} onClick={()=>{setShowAddBorrower(false);setEditingBorrowerId(null);}}>
+          <div style={S.modal} onClick={e=>e.stopPropagation()}>
+            <h3 style={{ marginBottom:16, color:COLORS.text }}>{editingBorrowerId ? "✏️ แก้ไขข้อมูลลูกค้า" : "➕ เพิ่มลูกค้าใหม่"}</h3>
+            <div style={S.fg}>
+              <label style={S.label}>ชื่อ-นามสกุล</label>
+              <input style={S.input(false)} value={newBorrower.name} onChange={e=>setNewBorrower(p=>({...p,name:e.target.value}))} placeholder="คุณ..."/>
+            </div>
+            <div style={S.fg}>
+              <label style={S.label}>เบอร์โทร</label>
+              <input style={S.input(false)} value={newBorrower.phone} onChange={e=>setNewBorrower(p=>({...p,phone:e.target.value}))} placeholder="08x-xxx-xxxx"/>
+            </div>
+            <div style={{ display:"flex", gap:10, marginTop:16 }}>
+              <button style={S.btn(COLORS.purple)} onClick={saveBorrower}>บันทึก</button>
+              <button style={S.btnO} onClick={()=>{setShowAddBorrower(false);setEditingBorrowerId(null);}}>ยกเลิก</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Save Image Modal — iOS long-press-to-save fallback (guaranteed to work) */}
+      {saveImageUrl && (
+        <div style={{ ...S.mo, background:"rgba(20,15,30,0.85)" }} onClick={()=>setSaveImageUrl("")}>
+          <div style={{ maxWidth:420, width:"100%", display:"flex", flexDirection:"column", alignItems:"center", gap:14 }} onClick={e=>e.stopPropagation()}>
+            <div style={{ background:"#fff", borderRadius:14, padding:"12px 18px", textAlign:"center", boxShadow:"0 10px 40px rgba(0,0,0,0.3)" }}>
+              <div style={{ fontWeight:800, fontSize:15, color:COLORS.text, marginBottom:4 }}>📲 บันทึกรูปภาพ</div>
+              <div style={{ fontSize:13, color:COLORS.textLight }}>กดค้างที่รูปด้านล่าง แล้วเลือก <strong>"บันทึกลงในรูปภาพ"</strong></div>
+            </div>
+            <img
+              src={saveImageUrl}
+              alt={saveImageName}
+              style={{ maxWidth:"100%", maxHeight:"65vh", borderRadius:14, boxShadow:"0 10px 40px rgba(0,0,0,0.4)" }}
+            />
+            <button
+              style={{ background:"rgba(255,255,255,0.95)", border:"none", borderRadius:24, padding:"10px 28px", cursor:"pointer", color:COLORS.text, fontWeight:700, fontSize:14, fontFamily:"inherit" }}
+              onClick={()=>setSaveImageUrl("")}
+            >
+              ปิดหน้าต่างนี้
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Loan Modal */}
+      {editingLoan && (
+        <div style={S.mo} onClick={()=>setEditingLoan(null)}>
+          <div style={{...S.modal, maxWidth:480, maxHeight:"85vh", overflowY:"auto"}} onClick={e=>e.stopPropagation()}>
+            <h3 style={{ marginBottom:4, color:COLORS.text }}>✏️ แก้ไขใบแจ้งหนี้</h3>
+            <div style={{ fontSize:12, color:COLORS.textLight, marginBottom:16 }}>{editingLoan.invoiceNo}</div>
+
+            <div style={S.fg}>
+              <label style={S.label}>ชื่อลูกค้า</label>
+              <input style={S.input(false)} value={editingLoan.borrowerName} onChange={e=>setEditingLoan(p=>({...p,borrowerName:e.target.value}))}/>
+            </div>
+            <div style={S.fg}>
+              <label style={S.label}>เบอร์โทร</label>
+              <input style={S.input(false)} value={editingLoan.borrowerPhone} onChange={e=>setEditingLoan(p=>({...p,borrowerPhone:e.target.value}))}/>
+            </div>
+
+            {editingLoan.loanType === "cash" ? (
+              <>
+                <div style={S.g2}>
+                  <div style={S.fg}>
+                    <label style={S.label}>จำนวนเงินกู้ (บาท)</label>
+                    <input type="number" style={S.input(false)} value={editingLoan.amount} onChange={e=>setEditingLoan(p=>({...p,amount:e.target.value}))}/>
+                  </div>
+                  <div style={S.fg}>
+                    <label style={S.label}>ดอกเบี้ย (บาท)</label>
+                    <input type="number" style={S.input(false)} value={editingLoan.interestAmount} onChange={e=>setEditingLoan(p=>({...p,interestAmount:e.target.value}))}/>
+                  </div>
+                </div>
+                <div style={S.fg}>
+                  <label style={S.label}>ต้นทุน Shopee (ถ้ามี)</label>
+                  <input type="number" style={S.input(false)} value={editingLoan.shopeeInterest} onChange={e=>setEditingLoan(p=>({...p,shopeeInterest:e.target.value}))}/>
+                </div>
+              </>
+            ) : (
+              <>
+                <div style={S.fg}>
+                  <label style={S.label}>ชื่อสินค้า</label>
+                  <input style={S.input(false)} value={editingLoan.productName} onChange={e=>setEditingLoan(p=>({...p,productName:e.target.value}))}/>
+                </div>
+                <div style={S.g2}>
+                  <div style={S.fg}>
+                    <label style={S.label}>จำนวนงวด (เดือน)</label>
+                    <input type="number" style={S.input(false)} value={editingLoan.productMonths} onChange={e=>setEditingLoan(p=>({...p,productMonths:e.target.value}))}/>
+                  </div>
+                  <div style={S.fg}>
+                    <label style={S.label}>ราคา/งวด (บาท)</label>
+                    <input type="number" style={S.input(false)} value={editingLoan.pricePerMonth} onChange={e=>setEditingLoan(p=>({...p,pricePerMonth:e.target.value}))}/>
+                  </div>
+                </div>
+                <div style={S.fg}>
+                  <label style={S.label}>ต้นทุน Shopee (ถ้ามี)</label>
+                  <input type="number" style={S.input(false)} value={editingLoan.shopeeProductInterest} onChange={e=>setEditingLoan(p=>({...p,shopeeProductInterest:e.target.value}))}/>
+                </div>
+              </>
+            )}
+
+            <div style={S.fg}>
+              <label style={S.label}>กำหนดชำระ</label>
+              <input type="date" style={S.input(false)} value={editingLoan.dueDate} onChange={e=>setEditingLoan(p=>({...p,dueDate:e.target.value}))}/>
+            </div>
+            <div style={S.fg}>
+              <label style={S.label}>หมายเหตุ</label>
+              <textarea style={{...S.input(false),minHeight:60,resize:"vertical"}} value={editingLoan.notes} onChange={e=>setEditingLoan(p=>({...p,notes:e.target.value}))}/>
+            </div>
+            <div style={S.fg}>
+              <label style={S.label}>สถานะ</label>
+              <div style={{ display:"flex", gap:8 }}>
+                {[{v:false,l:"รอชำระ"},{v:true,l:"ชำระแล้ว"}].map(o=>(
+                  <button key={String(o.v)} onClick={()=>setEditingLoan(p=>({...p,paid:o.v}))}
+                    style={{ flex:1, padding:"8px 0", borderRadius:10, border:`2px solid ${editingLoan.paid===o.v?COLORS.purple:"#E5E7EB"}`, background:editingLoan.paid===o.v?COLORS.purpleLight:"#fff", color:editingLoan.paid===o.v?COLORS.purple:"#9CA3AF", fontWeight:700, fontSize:13, cursor:"pointer", fontFamily:"inherit" }}>
+                    {o.l}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ display:"flex", gap:10, marginTop:16 }}>
+              <button style={S.btn(COLORS.purple)} onClick={saveEditedLoan}>💾 บันทึกการแก้ไข</button>
+              <button style={S.btnO} onClick={()=>setEditingLoan(null)}>ยกเลิก</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {deleteConfirmLoan && (
+        <div style={S.mo} onClick={()=>setDeleteConfirmLoan(null)}>
+          <div style={S.modal} onClick={e=>e.stopPropagation()}>
+            <div style={{ fontSize:40, textAlign:"center", marginBottom:8 }}>🗑️</div>
+            <h3 style={{ textAlign:"center", marginBottom:8, color:COLORS.text }}>ลบใบแจ้งหนี้นี้?</h3>
+            <div style={{ textAlign:"center", fontSize:14, color:COLORS.textLight, marginBottom:4 }}>
+              {deleteConfirmLoan.invoiceNo} — {deleteConfirmLoan.borrowerName}
+            </div>
+            <div style={{ textAlign:"center", fontSize:13, color:"#C0392B", marginBottom:18 }}>
+              การลบไม่สามารถย้อนกลับได้ และยอดในแดชบอร์ดจะถูกหักออกทันที
+            </div>
+            <div style={{ display:"flex", gap:10 }}>
+              <button style={{ flex:1, background:"linear-gradient(135deg,#F87171,#DC2626)", border:"none", borderRadius:10, padding:"10px 0", cursor:"pointer", color:"#fff", fontWeight:700, fontSize:14, fontFamily:"inherit" }} onClick={confirmDeleteLoan}>
+                ลบเลย
+              </button>
+              <button style={S.btnO} onClick={()=>setDeleteConfirmLoan(null)}>ยกเลิก</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(<App />);
+</script>
+
+<!-- ลงทะเบียน Service Worker เพื่อให้แอปเปิดได้แม้ไม่มีเน็ต (PWA offline support) -->
+<script>
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("sw.js").catch(() => {});
+    });
+  }
+</script>
+</body>
+</html>
